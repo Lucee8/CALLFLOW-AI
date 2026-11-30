@@ -1,0 +1,94 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // CALLFLOW Multi-Tenant Security Rules (Blueprint for Stage 2 Provisioning)
+    // Enforces strict businessId tenant isolation and role-based access control.
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && request.auth.token.superAdmin == true;
+    }
+
+    function memberDocPath(businessId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid);
+    }
+
+    function isBusinessMember(businessId) {
+      return isAuthenticated() && exists(memberDocPath(businessId));
+    }
+
+    function getMemberRole(businessId) {
+      return get(memberDocPath(businessId)).data.role;
+    }
+
+    function isBusinessAdmin(businessId) {
+      return isBusinessMember(businessId) && getMemberRole(businessId) in ['owner', 'admin'];
+    }
+
+    function isBusinessOwner(businessId) {
+      return isBusinessMember(businessId) && getMemberRole(businessId) == 'owner';
+    }
+
+    // Tenant root document
+    match /businesses/{businessId} {
+      allow read: if isBusinessMember(businessId) || isSuperAdmin();
+      allow create: if isAuthenticated() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isBusinessAdmin(businessId) || isSuperAdmin();
+      allow delete: if isSuperAdmin();
+
+      // Team members & RBAC
+      match /members/{memberId} {
+        allow read: if isBusinessMember(businessId) || isSuperAdmin();
+        allow write: if isBusinessAdmin(businessId) || isSuperAdmin();
+      }
+
+      // Isolated phone numbers & telephony integration configs
+      match /phoneConfigs/{configId} {
+        allow read: if isBusinessMember(businessId) || isSuperAdmin();
+        allow write: if isBusinessAdmin(businessId);
+      }
+
+      // WhatsApp message templates
+      match /templates/{templateId} {
+        allow read: if isBusinessMember(businessId) || isSuperAdmin();
+        allow write: if isBusinessAdmin(businessId);
+      }
+
+      // Post-call automation rules
+      match /automationRules/{ruleId} {
+        allow read: if isBusinessMember(businessId) || isSuperAdmin();
+        allow write: if isBusinessAdmin(businessId);
+      }
+
+      // Call records (written primarily by verified Cloud Functions webhooks)
+      match /callRecords/{callId} {
+        allow read: if isBusinessMember(businessId) || isSuperAdmin();
+        allow write: if false; // Mutated only via server-side Cloud Functions / Admin SDK
+      }
+
+      // Subscription & billing ledger
+      match /billing/{docId} {
+        allow read: if isBusinessAdmin(businessId) || isSuperAdmin();
+        allow write: if isSuperAdmin(); // Mutated via verified payment webhook Cloud Functions
+      }
+    }
+
+    // Global platform user index (maps auth UID to accessible businessIds)
+    match /users/{userId} {
+      allow read, update: if isAuthenticated() && request.auth.uid == userId;
+      allow create: if isAuthenticated() && request.auth.uid == userId;
+      allow delete: if isSuperAdmin();
+    }
+
+    // Super Admin audit logs & platform configuration
+    match /platform/{docId} {
+      allow read, write: if isSuperAdmin();
+    }
+  }
+}
