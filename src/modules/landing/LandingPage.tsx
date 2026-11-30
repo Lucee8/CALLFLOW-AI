@@ -9,7 +9,11 @@ import { Navbar } from '../../components/landing/Navbar';
 import { PricingSection } from '../../components/landing/PricingSection';
 import { WorkflowSimulator } from '../../components/landing/WorkflowSimulator';
 
-export function LandingPage() {
+interface LandingPageProps {
+  onOpenDashboard: () => void;
+}
+
+export function LandingPage({ onOpenDashboard }: LandingPageProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState<string | undefined>(undefined);
 
@@ -20,7 +24,10 @@ export function LandingPage() {
 
   return (
     <div className="min-h-screen bg-[#090C10] text-[#F3F6FA]">
-      <Navbar onRequestAccess={() => handleOpenModal()} />
+      <Navbar
+        onRequestAccess={() => handleOpenModal()}
+        onOpenDashboard={onOpenDashboard}
+      />
       <main>
         <HeroSection onRequestAccess={() => handleOpenModal()} />
         <WorkflowSimulator />

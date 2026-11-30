@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { Menu, X } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 
 interface NavbarProps {
   onRequestAccess: () => void;
+  onOpenDashboard: () => void;
 }
 
 const NAV_LINKS = [
@@ -12,8 +14,10 @@ const NAV_LINKS = [
   { label: 'Pricing', href: '#pricing' },
 ];
 
-export function Navbar({ onRequestAccess }: NavbarProps) {
+export function Navbar({ onRequestAccess, onOpenDashboard }: NavbarProps) {
+  const { user } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const accountActionLabel = user ? 'Dashboard' : 'Sign In';
 
   return (
     <header className="sticky top-0 z-40 border-b border-white/10 bg-[#090C10]/90 backdrop-blur-md">
@@ -40,6 +44,13 @@ export function Navbar({ onRequestAccess }: NavbarProps) {
               {link.label}
             </a>
           ))}
+          <button
+            type="button"
+            onClick={onOpenDashboard}
+            className="whitespace-nowrap shrink-0 py-1 text-emerald-400 transition-colors duration-150 hover:text-emerald-300 hover:underline hover:underline-offset-8 hover:decoration-emerald-400/70 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400 cursor-pointer"
+          >
+            {accountActionLabel}
+          </button>
         </nav>
 
         {/* Zone 3: Single primary action */}
@@ -78,6 +89,16 @@ export function Navbar({ onRequestAccess }: NavbarProps) {
                 {link.label}
               </a>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onOpenDashboard();
+              }}
+              className="flex min-h-[44px] items-center text-left text-base font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
+            >
+              {accountActionLabel}
+            </button>
             <button
               type="button"
               onClick={() => {

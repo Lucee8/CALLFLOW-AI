@@ -1,4 +1,4 @@
-export type UserRole = 'owner' | 'admin' | 'agent' | 'viewer' | 'super_admin';
+export type UserRole = 'owner' | 'admin' | 'manager' | 'agent' | 'viewer' | 'super_admin';
 
 export type SubscriptionTier = 'starter' | 'growth' | 'scale' | 'enterprise';
 

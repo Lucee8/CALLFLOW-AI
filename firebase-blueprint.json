@@ -1,0 +1,344 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated CALLFLOW user profile (never stores passwords or RBAC role claims).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "defaultBusinessId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserBusinessMembership": {
+      "title": "UserBusinessMembership",
+      "description": "User-scoped index mapping an authenticated UID to authorized business tenants.",
+      "type": "object",
+      "properties": {
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["owner", "admin", "manager", "agent"] },
+        "status": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["businessId", "businessName", "uid", "role", "status", "createdAt", "updatedAt"]
+    },
+    "Business": {
+      "title": "Business",
+      "description": "Isolated tenant business account with Indian GSTIN and validated IST operating hours.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "legalName": { "type": "string", "maxLength": 160 },
+        "gstin": { "type": "string", "maxLength": 15 },
+        "industry": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "state": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "timezone": { "type": "string", "enum": ["Asia/Kolkata"] },
+        "supportPhoneE164": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "websiteUrl": { "type": "string", "maxLength": 200 },
+        "businessHours": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "accountStatus", "name", "industry", "city", "state", "timezone", "supportPhoneE164", "businessHours", "createdAt", "updatedAt"]
+    },
+    "BusinessMember": {
+      "title": "BusinessMember",
+      "description": "Canonical RBAC membership record for a business tenant.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phoneE164": { "type": "string", "maxLength": 20 },
+        "role": { "type": "string", "enum": ["owner", "admin", "manager", "agent"] },
+        "status": { "type": "string", "enum": ["invited", "active", "suspended"] },
+        "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "inviteId": { "type": "string", "maxLength": 128 },
+        "invitedAt": { "type": "string", "format": "date-time" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessId", "email", "fullName", "role", "status", "invitedByUid", "invitedAt", "updatedAt"]
+    },
+    "BusinessInvitation": {
+      "title": "BusinessInvitation",
+      "description": "Tenant-scoped pending invitation enabling secure atomic onboarding of invited members.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["admin", "manager", "agent"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "acceptedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "businessName", "email", "fullName", "role", "status", "invitedByUid", "createdAt", "updatedAt"]
+    },
+    "PhoneNumber": {
+      "title": "PhoneNumber",
+      "description": "Cloud telephony virtual number bound to a business tenant; provisioning/webhook fields are backend-managed.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "virtualNumberE164": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "provider": { "type": "string", "enum": ["exotel", "knowlarity", "ozonetel", "twilio", "custom_webhook"] },
+        "providerNumberId": { "type": "string", "maxLength": 128 },
+        "webhookEndpointId": { "type": "string", "maxLength": 100 },
+        "webhookConfigVerified": { "type": "boolean" },
+        "assignedDesk": { "type": "string", "maxLength": 100 },
+        "connectionState": { "type": "string", "enum": ["not_connected", "webhook_configured"] },
+        "isActive": { "type": "boolean" },
+        "callsLast30Days": { "type": "number" },
+        "lastWebhookEventAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "label", "virtualNumberE164", "provider", "connectionState", "isActive", "createdAt", "updatedAt"]
+    },
+    "WhatsAppTemplate": {
+      "title": "WhatsAppTemplate",
+      "description": "Business-configured WhatsApp message template; only backend services may change approvalStatus.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "language": { "type": "string", "enum": ["en", "en_IN", "hi"] },
+        "category": { "type": "string", "enum": ["UTILITY", "MARKETING", "AUTHENTICATION"] },
+        "approvalStatus": { "type": "string", "enum": ["draft", "pending_meta_review", "approved", "rejected"] },
+        "headerText": { "type": "string", "maxLength": 120 },
+        "bodyText": { "type": "string", "minLength": 5, "maxLength": 1024 },
+        "footerText": { "type": "string", "maxLength": 120 },
+        "ctaButtonLabel": { "type": "string", "maxLength": 60 },
+        "ctaButtonUrl": { "type": "string", "maxLength": 300 },
+        "variables": { "type": "array" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "language", "category", "approvalStatus", "bodyText", "variables", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "AutomationRule": {
+      "title": "AutomationRule",
+      "description": "Post-call trigger rule linking validated call outcomes, existing phone numbers (max 5), and an approved WhatsApp template.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "isEnabled": { "type": "boolean" },
+        "triggerOutcomes": { "type": "array" },
+        "phoneConfigIds": { "type": "array" },
+        "templateId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "delaySeconds": { "type": "number" },
+        "cooldownMinutes": { "type": "number" },
+        "onlyOutsideBusinessHours": { "type": "boolean" },
+        "createdByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "name", "isEnabled", "triggerOutcomes", "phoneConfigIds", "templateId", "delaySeconds", "cooldownMinutes", "onlyOutsideBusinessHours", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "CallRecord": {
+      "title": "CallRecord",
+      "description": "Server-ingested call event and post-call WhatsApp dispatch status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "phoneConfigId": { "type": "string" },
+        "callerNumberE164": { "type": "string" },
+        "callerName": { "type": "string" },
+        "assignedAgentName": { "type": "string" },
+        "direction": { "type": "string", "enum": ["inbound", "outbound"] },
+        "outcome": { "type": "string", "enum": ["missed", "answered", "voicemail", "busy", "after_hours"] },
+        "durationSeconds": { "type": "number" },
+        "startedAt": { "type": "string" },
+        "endedAt": { "type": "string" },
+        "matchedRuleId": { "type": "string" },
+        "whatsappDispatchStatus": { "type": "string" },
+        "whatsappMessageId": { "type": "string" },
+        "ingestedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "phoneConfigId", "callerNumberE164", "direction", "outcome", "durationSeconds", "startedAt", "endedAt", "whatsappDispatchStatus", "ingestedAt"]
+    },
+    "WhatsAppOptInRecord": {
+      "title": "WhatsAppOptInRecord",
+      "description": "Server-verified proof of customer WhatsApp opt-in consent.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "phoneE164": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "source": { "type": "string", "enum": ["whatsapp_inbound_keyword", "ivr_dtmf_consent", "web_form_otp", "signed_consent_upload"] },
+        "status": { "type": "string", "enum": ["verified", "revoked"] },
+        "evidenceReference": { "type": "string", "minLength": 4, "maxLength": 300 },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "verifiedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "phoneE164", "source", "status", "evidenceReference", "capturedAt", "verifiedAt"]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Tenant-scoped customer CRM record with optional call history and verifiable WhatsApp opt-in reference.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phoneE164": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "email": { "type": "string", "maxLength": 254 },
+        "city": { "type": "string", "maxLength": 80 },
+        "segment": { "type": "string", "maxLength": 80 },
+        "whatsappOptIn": { "type": "boolean" },
+        "optInRecordId": { "type": "string", "maxLength": 128 },
+        "optInSource": { "type": "string", "enum": ["whatsapp_inbound_keyword", "ivr_dtmf_consent", "web_form_otp", "signed_consent_upload"] },
+        "optInVerifiedAt": { "type": "string", "format": "date-time" },
+        "totalCalls": { "type": "number" },
+        "lastCallAt": { "type": "string", "maxLength": 40 },
+        "lastOutcome": { "type": "string", "enum": ["missed", "answered", "voicemail", "busy", "after_hours"] },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "fullName", "phoneE164", "city", "segment", "whatsappOptIn", "notes", "createdAt", "updatedAt"]
+    },
+    "AnalyticsPeriod": {
+      "title": "AnalyticsPeriod",
+      "description": "Server-aggregated daily call and WhatsApp delivery analytics.",
+      "type": "object",
+      "properties": {
+        "businessId": { "type": "string" },
+        "isoDate": { "type": "string" },
+        "dateLabel": { "type": "string" },
+        "totalCalls": { "type": "number" },
+        "missedCalls": { "type": "number" },
+        "answeredCalls": { "type": "number" },
+        "afterHoursCalls": { "type": "number" },
+        "whatsappSent": { "type": "number" },
+        "whatsappDelivered": { "type": "number" },
+        "whatsappRead": { "type": "number" },
+        "cooldownSkipped": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["businessId", "isoDate", "dateLabel", "totalCalls", "missedCalls", "answeredCalls", "afterHoursCalls", "whatsappSent", "whatsappDelivered", "whatsappRead", "cooldownSkipped", "updatedAt"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Server-managed INR subscription tier and monthly WhatsApp quota.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "tier": { "type": "string", "enum": ["starter", "growth", "scale", "enterprise"] },
+        "cycle": { "type": "string", "enum": ["monthly", "annual"] },
+        "status": { "type": "string", "enum": ["trialing", "active", "past_due", "canceled"] },
+        "monthlyMessageQuota": { "type": "number" },
+        "messagesUsedThisCycle": { "type": "number" },
+        "includedVirtualNumbers": { "type": "number" },
+        "currentPeriodStart": { "type": "string" },
+        "currentPeriodEnd": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "tier", "cycle", "status", "monthlyMessageQuota", "messagesUsedThisCycle", "includedVirtualNumbers", "currentPeriodStart", "currentPeriodEnd", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Server-generated Indian GST invoice for a business subscription period.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "businessId": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "billingPeriod": { "type": "string" },
+        "issuedDate": { "type": "string" },
+        "planName": { "type": "string" },
+        "subtotalInr": { "type": "number" },
+        "gstInr": { "type": "number" },
+        "totalInr": { "type": "number" },
+        "status": { "type": "string", "enum": ["paid", "pending"] },
+        "gstBreakdownType": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "businessId", "invoiceNumber", "billingPeriod", "issuedDate", "planName", "subtotalInr", "gstInr", "totalInr", "status", "gstBreakdownType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Private authenticated user profile."
+    },
+    "/users/{uid}/memberships/{businessId}": {
+      "schema": { "$ref": "#/entities/UserBusinessMembership" },
+      "description": "Authorized business membership index for fast tenant discovery."
+    },
+    "/businesses/{businessId}": {
+      "schema": { "$ref": "#/entities/Business" },
+      "description": "Isolated tenant business root document."
+    },
+    "/businesses/{businessId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/BusinessMember" },
+      "description": "Canonical tenant RBAC memberships (owner, admin, manager, agent)."
+    },
+    "/businesses/{businessId}/invitations/{inviteId}": {
+      "schema": { "$ref": "#/entities/BusinessInvitation" },
+      "description": "Pending team invitations with verified-email atomic claim."
+    },
+    "/businesses/{businessId}/phoneNumbers/{phoneId}": {
+      "schema": { "$ref": "#/entities/PhoneNumber" },
+      "description": "Tenant-scoped cloud telephony virtual phone numbers."
+    },
+    "/businesses/{businessId}/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/WhatsAppTemplate" },
+      "description": "Tenant-scoped WhatsApp message templates."
+    },
+    "/businesses/{businessId}/automations/{ruleId}": {
+      "schema": { "$ref": "#/entities/AutomationRule" },
+      "description": "Tenant-scoped post-call automation rules."
+    },
+    "/businesses/{businessId}/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallRecord" },
+      "description": "Server-ingested call records and WhatsApp dispatch statuses."
+    },
+    "/businesses/{businessId}/optInRecords/{optInId}": {
+      "schema": { "$ref": "#/entities/WhatsAppOptInRecord" },
+      "description": "Server-verified WhatsApp consent evidence records."
+    },
+    "/businesses/{businessId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/Contact" },
+      "description": "Tenant-scoped customer contacts and verifiable WhatsApp opt-in status."
+    },
+    "/businesses/{businessId}/analytics/{periodId}": {
+      "schema": { "$ref": "#/entities/AnalyticsPeriod" },
+      "description": "Server-aggregated daily call and WhatsApp delivery analytics."
+    },
+    "/businesses/{businessId}/subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/Subscription" },
+      "description": "Server-managed subscription plan and monthly usage quota."
+    },
+    "/businesses/{businessId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Server-generated Indian GST invoices."
+    }
+  }
+}

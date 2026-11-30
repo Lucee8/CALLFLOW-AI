@@ -3,92 +3,807 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // =========================================================================
-    // CALLFLOW Multi-Tenant Security Rules (Blueprint for Stage 2 Provisioning)
-    // Enforces strict businessId tenant isolation and role-based access control.
+    // CALLFLOW Multi-Tenant Security Rules (Stage 3.4 — Finalized, Review Before Deploy)
+    // Enforces zero-trust businessId isolation, tenant suspension blocking,
+    // backend-only template/phone/opt-in trust boundaries, verified invitations,
+    // atomic membership sync, and PII isolation for agent roles.
     // =========================================================================
 
-    function isAuthenticated() {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
       return request.auth != null;
     }
 
-    function isSuperAdmin() {
-      return isAuthenticated() && request.auth.token.superAdmin == true;
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function memberDocPath(businessId) {
-      return /databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid);
+    function incoming() {
+      return request.resource.data;
     }
 
-    function isBusinessMember(businessId) {
-      return isAuthenticated() && exists(memberDocPath(businessId));
+    function existing() {
+      return resource.data;
     }
 
-    function getMemberRole(businessId) {
-      return get(memberDocPath(businessId)).data.role;
+    function businessPath(businessId) {
+      return /databases/$(database)/documents/businesses/$(businessId);
     }
 
-    function isBusinessAdmin(businessId) {
-      return isBusinessMember(businessId) && getMemberRole(businessId) in ['owner', 'admin'];
+    function memberPath(businessId, uid) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(uid);
     }
 
-    function isBusinessOwner(businessId) {
-      return isBusinessMember(businessId) && getMemberRole(businessId) == 'owner';
+    function userMembershipPath(uid, businessId) {
+      return /databases/$(database)/documents/users/$(uid)/memberships/$(businessId);
     }
 
-    // Tenant root document
-    match /businesses/{businessId} {
-      allow read: if isBusinessMember(businessId) || isSuperAdmin();
-      allow create: if isAuthenticated() && request.resource.data.ownerUid == request.auth.uid;
-      allow update: if isBusinessAdmin(businessId) || isSuperAdmin();
-      allow delete: if isSuperAdmin();
-
-      // Team members & RBAC
-      match /members/{memberId} {
-        allow read: if isBusinessMember(businessId) || isSuperAdmin();
-        allow write: if isBusinessAdmin(businessId) || isSuperAdmin();
-      }
-
-      // Isolated phone numbers & telephony integration configs
-      match /phoneConfigs/{configId} {
-        allow read: if isBusinessMember(businessId) || isSuperAdmin();
-        allow write: if isBusinessAdmin(businessId);
-      }
-
-      // WhatsApp message templates
-      match /templates/{templateId} {
-        allow read: if isBusinessMember(businessId) || isSuperAdmin();
-        allow write: if isBusinessAdmin(businessId);
-      }
-
-      // Post-call automation rules
-      match /automationRules/{ruleId} {
-        allow read: if isBusinessMember(businessId) || isSuperAdmin();
-        allow write: if isBusinessAdmin(businessId);
-      }
-
-      // Call records (written primarily by verified Cloud Functions webhooks)
-      match /callRecords/{callId} {
-        allow read: if isBusinessMember(businessId) || isSuperAdmin();
-        allow write: if false; // Mutated only via server-side Cloud Functions / Admin SDK
-      }
-
-      // Subscription & billing ledger
-      match /billing/{docId} {
-        allow read: if isBusinessAdmin(businessId) || isSuperAdmin();
-        allow write: if isSuperAdmin(); // Mutated via verified payment webhook Cloud Functions
-      }
+    function invitationPath(businessId, inviteId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/invitations/$(inviteId);
     }
 
-    // Global platform user index (maps auth UID to accessible businessIds)
+    function templatePath(businessId, templateId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/templates/$(templateId);
+    }
+
+    function phonePath(businessId, phoneId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/phoneNumbers/$(phoneId);
+    }
+
+    function optInPath(businessId, optInId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/optInRecords/$(optInId);
+    }
+
+    function isActiveBusiness(businessId) {
+      return exists(businessPath(businessId))
+        && get(businessPath(businessId)).data.accountStatus == 'active';
+    }
+
+    function isActiveMember(businessId) {
+      return isSignedIn()
+        && isActiveBusiness(businessId)
+        && exists(memberPath(businessId, request.auth.uid))
+        && get(memberPath(businessId, request.auth.uid)).data.status == 'active';
+    }
+
+    function memberRole(businessId) {
+      return get(memberPath(businessId, request.auth.uid)).data.role;
+    }
+
+    function isAdminOrOwner(businessId) {
+      return isActiveMember(businessId) && memberRole(businessId) in ['owner', 'admin'];
+    }
+
+    function isManagerOrAbove(businessId) {
+      return isActiveMember(businessId) && memberRole(businessId) in ['owner', 'admin', 'manager'];
+    }
+
+    function hasVerifiedMatchingEmail(targetEmail) {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == targetEmail.lower();
+    }
+
+    // --- Field & Array Validation Helpers ---
+    function isValidBusinessHourEntry(entry) {
+      return entry is map
+        && entry.keys().hasAll(['dayOfWeek', 'isOpen', 'openTime', 'closeTime'])
+        && entry.keys().hasOnly(['dayOfWeek', 'isOpen', 'openTime', 'closeTime'])
+        && entry.dayOfWeek is int && entry.dayOfWeek >= 0 && entry.dayOfWeek <= 6
+        && entry.isOpen is bool
+        && entry.openTime is string && entry.openTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
+        && entry.closeTime is string && entry.closeTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+
+    function isValidBusinessHoursList(hours) {
+      return hours is list
+        && hours.size() >= 1
+        && hours.size() <= 7
+        && (hours.size() < 1 || isValidBusinessHourEntry(hours[0]))
+        && (hours.size() < 2 || isValidBusinessHourEntry(hours[1]))
+        && (hours.size() < 3 || isValidBusinessHourEntry(hours[2]))
+        && (hours.size() < 4 || isValidBusinessHourEntry(hours[3]))
+        && (hours.size() < 5 || isValidBusinessHourEntry(hours[4]))
+        && (hours.size() < 6 || isValidBusinessHourEntry(hours[5]))
+        && (hours.size() < 7 || isValidBusinessHourEntry(hours[6]));
+    }
+
+    function isValidTemplateVariable(v) {
+      return v is map
+        && v.keys().hasAll(['key', 'label', 'sampleValue', 'source'])
+        && v.keys().hasOnly(['key', 'label', 'sampleValue', 'source'])
+        && v.key is string && v.key.size() >= 1 && v.key.size() <= 32
+        && v.label is string && v.label.size() >= 1 && v.label.size() <= 80
+        && v.sampleValue is string && v.sampleValue.size() <= 200
+        && v.source in ['caller_name', 'caller_number', 'business_name', 'agent_name', 'custom'];
+    }
+
+    function isValidTemplateVariablesList(vars) {
+      return vars is list
+        && vars.size() <= 10
+        && (vars.size() < 1 || isValidTemplateVariable(vars[0]))
+        && (vars.size() < 2 || isValidTemplateVariable(vars[1]))
+        && (vars.size() < 3 || isValidTemplateVariable(vars[2]))
+        && (vars.size() < 4 || isValidTemplateVariable(vars[3]))
+        && (vars.size() < 5 || isValidTemplateVariable(vars[4]))
+        && (vars.size() < 6 || isValidTemplateVariable(vars[5]))
+        && (vars.size() < 7 || isValidTemplateVariable(vars[6]))
+        && (vars.size() < 8 || isValidTemplateVariable(vars[7]))
+        && (vars.size() < 9 || isValidTemplateVariable(vars[8]))
+        && (vars.size() < 10 || isValidTemplateVariable(vars[9]));
+    }
+
+    function isValidPhoneConfigRef(businessId, phoneId) {
+      return isValidId(phoneId) && exists(phonePath(businessId, phoneId));
+    }
+
+    function areValidPhoneConfigIds(businessId, ids) {
+      return ids is list
+        && ids.size() <= 5
+        && (ids.size() < 1 || isValidPhoneConfigRef(businessId, ids[0]))
+        && (ids.size() < 2 || isValidPhoneConfigRef(businessId, ids[1]))
+        && (ids.size() < 3 || isValidPhoneConfigRef(businessId, ids[2]))
+        && (ids.size() < 4 || isValidPhoneConfigRef(businessId, ids[3]))
+        && (ids.size() < 5 || isValidPhoneConfigRef(businessId, ids[4]));
+    }
+
+    function isApprovedTemplate(businessId, templateId) {
+      return isValidId(templateId)
+        && exists(templatePath(businessId, templateId))
+        && get(templatePath(businessId, templateId)).data.approvalStatus == 'approved';
+    }
+
+    function hasVerifiableOptIn(businessId, data) {
+      return data.whatsappOptIn == false
+        || (
+          data.whatsappOptIn == true
+          && 'optInRecordId' in data
+          && isValidId(data.optInRecordId)
+          && exists(optInPath(businessId, data.optInRecordId))
+          && get(optInPath(businessId, data.optInRecordId)).data.businessId == businessId
+          && get(optInPath(businessId, data.optInRecordId)).data.phoneE164 == data.phoneE164
+          && get(optInPath(businessId, data.optInRecordId)).data.status == 'verified'
+        );
+    }
+
+    // --- Schema Validation Helpers ---
+    function isValidUserDoc(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'defaultBusinessId', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('defaultBusinessId' in data) || isValidId(data.defaultBusinessId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserMembershipIndex(data, userId, businessId) {
+      return data.keys().hasAll(['businessId', 'businessName', 'uid', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['businessId', 'businessName', 'uid', 'role', 'status', 'createdAt', 'updatedAt'])
+        && data.businessId == businessId
+        && data.uid == userId
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120
+        && data.role in ['owner', 'admin', 'manager', 'agent']
+        && data.status in ['invited', 'active', 'suspended']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusiness(data, businessId) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'accountStatus', 'name', 'industry', 'city',
+          'state', 'timezone', 'supportPhoneE164', 'businessHours', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'accountStatus', 'name', 'legalName', 'gstin', 'industry',
+          'city', 'state', 'timezone', 'websiteUrl', 'supportPhoneE164', 'businessHours',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == businessId
+        && isValidId(data.ownerUid)
+        && data.accountStatus in ['active', 'suspended']
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && (!('legalName' in data) || (data.legalName is string && data.legalName.size() <= 160))
+        && (!('gstin' in data) || (data.gstin is string && data.gstin.size() <= 15))
+        && data.industry is string && data.industry.size() >= 2 && data.industry.size() <= 80
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
+        && data.timezone == 'Asia/Kolkata'
+        && (!('websiteUrl' in data) || (data.websiteUrl is string && data.websiteUrl.size() <= 200))
+        && data.supportPhoneE164 is string && data.supportPhoneE164.size() >= 8 && data.supportPhoneE164.size() <= 20
+        && isValidBusinessHoursList(data.businessHours)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBusinessMember(data, businessId, memberUid) {
+      return data.keys().hasAll([
+          'uid', 'businessId', 'email', 'fullName', 'role', 'status',
+          'invitedByUid', 'invitedAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'businessId', 'email', 'fullName', 'phoneE164', 'role', 'status',
+          'invitedByUid', 'inviteId', 'invitedAt', 'joinedAt', 'updatedAt'
+        ])
+        && data.uid == memberUid
+        && data.businessId == businessId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && (!('phoneE164' in data) || (data.phoneE164 is string && data.phoneE164.size() <= 20))
+        && data.role in ['owner', 'admin', 'manager', 'agent']
+        && data.status in ['invited', 'active', 'suspended']
+        && isValidId(data.invitedByUid)
+        && (!('inviteId' in data) || isValidId(data.inviteId))
+        && data.invitedAt is timestamp
+        && (!('joinedAt' in data) || data.joinedAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvitation(data, businessId, inviteId) {
+      return data.keys().hasAll([
+          'id', 'businessId', 'businessName', 'email', 'fullName',
+          'role', 'status', 'invitedByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'businessName', 'email', 'fullName',
+          'role', 'status', 'invitedByUid', 'acceptedByUid',
+          'createdAt', 'acceptedAt', 'updatedAt'
+        ])
+        && data.id == inviteId
+        && data.businessId == businessId
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.role in ['admin', 'manager', 'agent']
+        && data.status in ['pending', 'accepted', 'revoked']
+        && isValidId(data.invitedByUid)
+        && (!('acceptedByUid' in data) || isValidId(data.acceptedByUid))
+        && data.createdAt is timestamp
+        && (!('acceptedAt' in data) || data.acceptedAt is timestamp)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPhoneNumber(data, businessId, phoneId) {
+      return data.keys().hasAll([
+          'id', 'businessId', 'label', 'virtualNumberE164', 'provider',
+          'connectionState', 'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'label', 'virtualNumberE164', 'provider',
+          'providerNumberId', 'webhookEndpointId', 'webhookConfigVerified',
+          'isActive', 'connectionState', 'assignedDesk',
+          'callsLast30Days', 'lastWebhookEventAt', 'createdAt', 'updatedAt'
+        ])
+        && data.id == phoneId
+        && data.businessId == businessId
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 100
+        && data.virtualNumberE164 is string && data.virtualNumberE164.size() >= 8 && data.virtualNumberE164.size() <= 20
+        && data.provider in ['exotel', 'knowlarity', 'ozonetel', 'twilio', 'custom_webhook']
+        && (!('providerNumberId' in data) || (data.providerNumberId is string && data.providerNumberId.size() <= 128))
+        && (!('webhookEndpointId' in data) || (data.webhookEndpointId is string && data.webhookEndpointId.size() >= 3 && data.webhookEndpointId.size() <= 100))
+        && (!('webhookConfigVerified' in data) || data.webhookConfigVerified is bool)
+        && data.isActive is bool
+        && data.connectionState in ['not_connected', 'webhook_configured']
+        && (!('assignedDesk' in data) || (data.assignedDesk is string && data.assignedDesk.size() <= 100))
+        && (!('callsLast30Days' in data) || (data.callsLast30Days is number && data.callsLast30Days >= 0))
+        && (!('lastWebhookEventAt' in data) || (data.lastWebhookEventAt is string && data.lastWebhookEventAt.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTemplate(data, businessId, templateId) {
+      return data.keys().hasAll([
+          'id', 'businessId', 'name', 'language', 'category',
+          'approvalStatus', 'bodyText', 'variables', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'name', 'language', 'category', 'approvalStatus',
+          'headerText', 'bodyText', 'footerText', 'ctaButtonLabel', 'ctaButtonUrl',
+          'variables', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == templateId
+        && data.businessId == businessId
+        && data.name is string && data.name.size() >= 3 && data.name.size() <= 128
+        && data.language in ['en', 'en_IN', 'hi']
+        && data.category in ['UTILITY', 'MARKETING', 'AUTHENTICATION']
+        && data.approvalStatus in ['draft', 'pending_meta_review', 'approved', 'rejected']
+        && (!('headerText' in data) || (data.headerText is string && data.headerText.size() <= 120))
+        && data.bodyText is string && data.bodyText.size() >= 5 && data.bodyText.size() <= 1024
+        && (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 120))
+        && (!('ctaButtonLabel' in data) || (data.ctaButtonLabel is string && data.ctaButtonLabel.size() <= 60))
+        && (!('ctaButtonUrl' in data) || (data.ctaButtonUrl is string && data.ctaButtonUrl.size() <= 300))
+        && isValidTemplateVariablesList(data.variables)
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAutomation(data, businessId, ruleId) {
+      return data.keys().hasAll([
+          'id', 'businessId', 'name', 'isEnabled', 'triggerOutcomes',
+          'phoneConfigIds', 'templateId', 'delaySeconds', 'cooldownMinutes',
+          'onlyOutsideBusinessHours', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'name', 'isEnabled', 'triggerOutcomes',
+          'phoneConfigIds', 'templateId', 'delaySeconds', 'cooldownMinutes',
+          'onlyOutsideBusinessHours', 'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.id == ruleId
+        && data.businessId == businessId
+        && data.name is string && data.name.size() >= 3 && data.name.size() <= 120
+        && data.isEnabled is bool
+        && data.triggerOutcomes is list
+        && data.triggerOutcomes.size() >= 1
+        && data.triggerOutcomes.size() <= 5
+        && data.triggerOutcomes.hasOnly(['missed', 'answered', 'voicemail', 'busy', 'after_hours'])
+        && areValidPhoneConfigIds(businessId, data.phoneConfigIds)
+        && isValidId(data.templateId)
+        && data.delaySeconds is number && data.delaySeconds >= 0 && data.delaySeconds <= 600
+        && data.cooldownMinutes is number && data.cooldownMinutes >= 15 && data.cooldownMinutes <= 43200
+        && data.onlyOutsideBusinessHours is bool
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContact(data, businessId, contactId) {
+      return data.keys().hasAll([
+          'id', 'businessId', 'fullName', 'phoneE164', 'city', 'segment',
+          'whatsappOptIn', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'businessId', 'fullName', 'phoneE164', 'email', 'city', 'segment',
+          'whatsappOptIn', 'optInRecordId', 'optInSource', 'optInVerifiedAt',
+          'totalCalls', 'lastCallAt', 'lastOutcome', 'notes',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == contactId
+        && data.businessId == businessId
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && data.phoneE164 is string && data.phoneE164.size() >= 8 && data.phoneE164.size() <= 20
+        && (!('email' in data) || (data.email is string && data.email.size() <= 254))
+        && data.city is string && data.city.size() <= 80
+        && data.segment is string && data.segment.size() <= 80
+        && data.whatsappOptIn is bool
+        && (!('optInRecordId' in data) || isValidId(data.optInRecordId))
+        && (!('optInSource' in data) || data.optInSource in ['whatsapp_inbound_keyword', 'ivr_dtmf_consent', 'web_form_otp', 'signed_consent_upload'])
+        && (!('optInVerifiedAt' in data) || data.optInVerifiedAt is timestamp)
+        && (!('totalCalls' in data) || (data.totalCalls is number && data.totalCalls >= 0))
+        && (!('lastCallAt' in data) || (data.lastCallAt is string && data.lastCallAt.size() <= 40))
+        && (!('lastOutcome' in data) || data.lastOutcome in ['missed', 'answered', 'voicemail', 'busy', 'after_hours'])
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Users Collection (Strict Self-Access Only, No Passwords or Roles) ---
     match /users/{userId} {
-      allow read, update: if isAuthenticated() && request.auth.uid == userId;
-      allow create: if isAuthenticated() && request.auth.uid == userId;
-      allow delete: if isSuperAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserDoc(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserDoc(incoming(), userId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultBusinessId', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+
+      // User's authorized business index (atomically mirrored with businesses/{businessId}/members/{uid})
+      match /memberships/{businessId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(businessId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(businessId)
+          && isValidUserMembershipIndex(incoming(), userId, businessId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(memberPath(businessId, userId))
+          && getAfter(memberPath(businessId, userId)).data.role == incoming().role
+          && getAfter(memberPath(businessId, userId)).data.status == incoming().status
+          && (request.auth.uid == userId || isAdminOrOwner(businessId));
+
+        allow update: if isSignedIn() && isValidId(userId) && isValidId(businessId)
+          && isValidUserMembershipIndex(incoming(), userId, businessId)
+          && incoming().businessId == existing().businessId
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existsAfter(memberPath(businessId, userId))
+          && getAfter(memberPath(businessId, userId)).data.role == incoming().role
+          && getAfter(memberPath(businessId, userId)).data.status == incoming().status
+          && (
+            // Branch 1: Tenant Admin or Owner updating role/status/name in sync with canonical member doc
+            (
+              isAdminOrOwner(businessId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'businessName', 'updatedAt'])
+            )
+            // Branch 2: Invited user accepting their UID-targeted invitation (role locked)
+            || (
+              request.auth.uid == userId
+              && isActiveBusiness(businessId)
+              && existing().status == 'invited'
+              && incoming().status == 'active'
+              && incoming().role == existing().role
+              && incoming().businessName == existing().businessName
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(businessId)
+          && isAdminOrOwner(businessId)
+          && !existsAfter(memberPath(businessId, userId));
+      }
     }
 
-    // Super Admin audit logs & platform configuration
-    match /platform/{docId} {
-      allow read, write: if isSuperAdmin();
+    // --- Multi-Tenant Business Root & Subcollections ---
+    match /businesses/{businessId} {
+      allow get: if isValidId(businessId) && isActiveMember(businessId);
+      allow list: if false; // Users discover authorized businesses via users/{uid}/memberships
+
+      // Atomic onboarding: creates active business + owner member doc + user membership index in one batch
+      allow create: if isSignedIn() && isValidId(businessId)
+        && isValidBusiness(incoming(), businessId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().accountStatus == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(memberPath(businessId, request.auth.uid))
+        && getAfter(memberPath(businessId, request.auth.uid)).data.role == 'owner'
+        && getAfter(memberPath(businessId, request.auth.uid)).data.status == 'active'
+        && existsAfter(userMembershipPath(request.auth.uid, businessId))
+        && getAfter(userMembershipPath(request.auth.uid, businessId)).data.role == 'owner'
+        && getAfter(userMembershipPath(request.auth.uid, businessId)).data.status == 'active';
+
+      allow update: if isValidId(businessId)
+        && isAdminOrOwner(businessId)
+        && isValidBusiness(incoming(), businessId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'legalName', 'gstin', 'industry', 'city', 'state',
+          'websiteUrl', 'supportPhoneE164', 'businessHours', 'updatedAt'
+        ])
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().accountStatus == existing().accountStatus
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+
+      // 1. Business Memberships & RBAC (PII isolated from agents/managers; atomic sync with users/{uid}/memberships)
+      match /members/{memberUid} {
+        allow get: if isValidId(businessId) && isValidId(memberUid)
+          && (
+            (isSignedIn() && isActiveBusiness(businessId) && request.auth.uid == memberUid)
+            || isAdminOrOwner(businessId)
+          );
+        allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
+
+        allow create: if isSignedIn() && isValidId(businessId) && isValidId(memberUid)
+          && isValidBusinessMember(incoming(), businessId, memberUid)
+          && incoming().updatedAt == request.time
+          && existsAfter(userMembershipPath(memberUid, businessId))
+          && getAfter(userMembershipPath(memberUid, businessId)).data.businessId == businessId
+          && getAfter(userMembershipPath(memberUid, businessId)).data.uid == memberUid
+          && getAfter(userMembershipPath(memberUid, businessId)).data.role == incoming().role
+          && getAfter(userMembershipPath(memberUid, businessId)).data.status == incoming().status
+          && (
+            // Case A: Initial business owner bootstrap during atomic business creation
+            (
+              memberUid == request.auth.uid
+              && incoming().role == 'owner'
+              && incoming().status == 'active'
+              && incoming().invitedByUid == request.auth.uid
+              && incoming().invitedAt == request.time
+              && incoming().joinedAt == request.time
+              && existsAfter(businessPath(businessId))
+              && getAfter(businessPath(businessId)).data.ownerUid == request.auth.uid
+              && getAfter(businessPath(businessId)).data.accountStatus == 'active'
+            )
+            // Case B: Admin or Owner adding/inviting non-owner team members
+            || (
+              isAdminOrOwner(businessId)
+              && incoming().role in ['admin', 'manager', 'agent']
+              && incoming().invitedByUid == request.auth.uid
+              && incoming().invitedAt == request.time
+            )
+            // Case C: Invited user accepting a verified email invitation atomically
+            || (
+              memberUid == request.auth.uid
+              && isActiveBusiness(businessId)
+              && !exists(memberPath(businessId, memberUid))
+              && 'inviteId' in incoming()
+              && isValidId(incoming().inviteId)
+              && exists(invitationPath(businessId, incoming().inviteId))
+              && get(invitationPath(businessId, incoming().inviteId)).data.status == 'pending'
+              && hasVerifiedMatchingEmail(get(invitationPath(businessId, incoming().inviteId)).data.email)
+              && incoming().email.lower() == get(invitationPath(businessId, incoming().inviteId)).data.email.lower()
+              && incoming().role == get(invitationPath(businessId, incoming().inviteId)).data.role
+              && incoming().status == 'active'
+              && incoming().invitedByUid == get(invitationPath(businessId, incoming().inviteId)).data.invitedByUid
+              && incoming().invitedAt == get(invitationPath(businessId, incoming().inviteId)).data.createdAt
+              && incoming().joinedAt == request.time
+              && getAfter(invitationPath(businessId, incoming().inviteId)).data.status == 'accepted'
+              && getAfter(invitationPath(businessId, incoming().inviteId)).data.acceptedByUid == request.auth.uid
+            )
+          );
+
+        allow update: if isValidId(businessId) && isValidId(memberUid)
+          && isValidBusinessMember(incoming(), businessId, memberUid)
+          && incoming().uid == existing().uid
+          && incoming().businessId == existing().businessId
+          && incoming().invitedAt == existing().invitedAt
+          && incoming().invitedByUid == existing().invitedByUid
+          && incoming().updatedAt == request.time
+          && existsAfter(userMembershipPath(memberUid, businessId))
+          && getAfter(userMembershipPath(memberUid, businessId)).data.role == incoming().role
+          && getAfter(userMembershipPath(memberUid, businessId)).data.status == incoming().status
+          && (
+            // Branch 1: Admin or Owner updating non-owner team member
+            (
+              isAdminOrOwner(businessId)
+              && memberUid != get(businessPath(businessId)).data.ownerUid
+              && incoming().role in ['admin', 'manager', 'agent']
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'fullName', 'phoneE164', 'joinedAt', 'updatedAt'])
+            )
+            // Branch 2: Invited user accepting their pending UID-targeted invitation
+            || (
+              isSignedIn()
+              && isActiveBusiness(businessId)
+              && request.auth.uid == memberUid
+              && existing().status == 'invited'
+              && incoming().status == 'active'
+              && incoming().role == existing().role
+              && incoming().email == existing().email
+              && incoming().fullName == existing().fullName
+              && incoming().joinedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'joinedAt', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isValidId(businessId) && isValidId(memberUid)
+          && isAdminOrOwner(businessId)
+          && memberUid != get(businessPath(businessId)).data.ownerUid
+          && !existsAfter(userMembershipPath(memberUid, businessId));
+      }
+
+      // 1b. Business Invitations (Email-based atomic onboarding)
+      match /invitations/{inviteId} {
+        allow get: if isValidId(businessId) && isValidId(inviteId)
+          && (
+            isAdminOrOwner(businessId)
+            || (isActiveBusiness(businessId) && hasVerifiedMatchingEmail(existing().email))
+          );
+        allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
+
+        allow create: if isValidId(businessId) && isValidId(inviteId)
+          && isAdminOrOwner(businessId)
+          && isValidInvitation(incoming(), businessId, inviteId)
+          && incoming().status == 'pending'
+          && incoming().invitedByUid == request.auth.uid
+          && !('acceptedByUid' in incoming())
+          && !('acceptedAt' in incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(businessId) && isValidId(inviteId)
+          && isValidInvitation(incoming(), businessId, inviteId)
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().businessName == existing().businessName
+          && incoming().email == existing().email
+          && incoming().fullName == existing().fullName
+          && incoming().role == existing().role
+          && incoming().invitedByUid == existing().invitedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Branch 1: Admin or Owner revoking a pending invite
+            (
+              isAdminOrOwner(businessId)
+              && existing().status == 'pending'
+              && incoming().status == 'revoked'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+            // Branch 2: Invited user with verified email claiming the invite atomically
+            || (
+              isActiveBusiness(businessId)
+              && existing().status == 'pending'
+              && hasVerifiedMatchingEmail(existing().email)
+              && incoming().status == 'accepted'
+              && incoming().acceptedByUid == request.auth.uid
+              && incoming().acceptedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedAt', 'updatedAt'])
+              && !exists(memberPath(businessId, request.auth.uid))
+              && existsAfter(memberPath(businessId, request.auth.uid))
+              && getAfter(memberPath(businessId, request.auth.uid)).data.role == existing().role
+              && getAfter(memberPath(businessId, request.auth.uid)).data.status == 'active'
+              && existsAfter(userMembershipPath(request.auth.uid, businessId))
+            )
+          );
+
+        allow delete: if isValidId(businessId) && isValidId(inviteId) && isAdminOrOwner(businessId);
+      }
+
+      // 2. Cloud Phone Numbers (Trusted provisioning/webhook/connection fields are backend-only)
+      match /phoneNumbers/{phoneId} {
+        allow get: if isValidId(businessId) && isValidId(phoneId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+
+        allow create: if isValidId(businessId) && isValidId(phoneId)
+          && isAdminOrOwner(businessId)
+          && isValidPhoneNumber(incoming(), businessId, phoneId)
+          && incoming().connectionState == 'not_connected'
+          && !('providerNumberId' in incoming())
+          && !('webhookEndpointId' in incoming())
+          && !('webhookConfigVerified' in incoming())
+          && !('lastWebhookEventAt' in incoming())
+          && (!('callsLast30Days' in incoming()) || incoming().callsLast30Days == 0)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(businessId) && isValidId(phoneId)
+          && isAdminOrOwner(businessId)
+          && isValidPhoneNumber(incoming(), businessId, phoneId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'assignedDesk', 'isActive', 'updatedAt'
+          ])
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().provider == existing().provider
+          && incoming().virtualNumberE164 == existing().virtualNumberE164
+          && incoming().connectionState == existing().connectionState
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(businessId) && isValidId(phoneId) && isAdminOrOwner(businessId);
+      }
+
+      // 3. WhatsApp Templates (Clients can only create 'draft' and cannot modify approvalStatus)
+      match /templates/{templateId} {
+        allow get: if isValidId(businessId) && isValidId(templateId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+
+        allow create: if isValidId(businessId) && isValidId(templateId)
+          && isManagerOrAbove(businessId)
+          && isValidTemplate(incoming(), businessId, templateId)
+          && incoming().approvalStatus == 'draft'
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(businessId) && isValidId(templateId)
+          && isManagerOrAbove(businessId)
+          && isValidTemplate(incoming(), businessId, templateId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'language', 'category', 'headerText',
+            'bodyText', 'footerText', 'ctaButtonLabel', 'ctaButtonUrl',
+            'variables', 'updatedAt'
+          ])
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().approvalStatus == existing().approvalStatus
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(businessId) && isValidId(templateId) && isManagerOrAbove(businessId);
+      }
+
+      // 4. Post-Call Automations (Validates every array item, phone refs, and approved template)
+      match /automations/{ruleId} {
+        allow get: if isValidId(businessId) && isValidId(ruleId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+
+        allow create: if isValidId(businessId) && isValidId(ruleId)
+          && isManagerOrAbove(businessId)
+          && isValidAutomation(incoming(), businessId, ruleId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isApprovedTemplate(businessId, incoming().templateId);
+
+        allow update: if isValidId(businessId) && isValidId(ruleId)
+          && isManagerOrAbove(businessId)
+          && isValidAutomation(incoming(), businessId, ruleId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'isEnabled', 'triggerOutcomes', 'phoneConfigIds',
+            'templateId', 'delaySeconds', 'cooldownMinutes',
+            'onlyOutsideBusinessHours', 'updatedAt'
+          ])
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isApprovedTemplate(businessId, incoming().templateId);
+
+        allow delete: if isValidId(businessId) && isValidId(ruleId) && isManagerOrAbove(businessId);
+      }
+
+      // 5. Call Records (Read-Only from Client; Ingested via Verified Cloud Functions)
+      match /calls/{callId} {
+        allow get: if isValidId(businessId) && isValidId(callId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+        allow write: if false;
+      }
+
+      // 6a. Verifiable WhatsApp Consent Evidence (Backend-Verified Read-Only)
+      match /optInRecords/{optInId} {
+        allow get: if isValidId(businessId) && isValidId(optInId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+        allow write: if false;
+      }
+
+      // 6b. Customer Contacts (Optional call-history fields; optIn=true requires backend-verified optInRecordId)
+      match /contacts/{contactId} {
+        allow get: if isValidId(businessId) && isValidId(contactId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+
+        allow create: if isValidId(businessId) && isValidId(contactId)
+          && isActiveMember(businessId)
+          && isValidContact(incoming(), businessId, contactId)
+          && hasVerifiableOptIn(businessId, incoming())
+          && !('lastCallAt' in incoming())
+          && !('lastOutcome' in incoming())
+          && (!('totalCalls' in incoming()) || incoming().totalCalls == 0)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(businessId) && isValidId(contactId)
+          && isActiveMember(businessId)
+          && isValidContact(incoming(), businessId, contactId)
+          && hasVerifiableOptIn(businessId, incoming())
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'email', 'city', 'segment',
+            'whatsappOptIn', 'optInRecordId', 'optInSource', 'optInVerifiedAt',
+            'notes', 'updatedAt'
+          ])
+          && incoming().id == existing().id
+          && incoming().businessId == existing().businessId
+          && incoming().phoneE164 == existing().phoneE164
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(businessId) && isValidId(contactId) && isManagerOrAbove(businessId);
+      }
+
+      // 7. Daily Analytics (Server-Aggregated Read-Only)
+      match /analytics/{periodId} {
+        allow get: if isValidId(businessId) && isValidId(periodId) && isActiveMember(businessId);
+        allow list: if isValidId(businessId) && isActiveMember(businessId);
+        allow write: if false;
+      }
+
+      // 8. Subscriptions & Billing (Server-Managed; Admin/Owner Read-Only)
+      match /subscriptions/{subscriptionId} {
+        allow get: if isValidId(businessId) && isValidId(subscriptionId) && isAdminOrOwner(businessId);
+        allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
+        allow write: if false;
+      }
+
+      match /invoices/{invoiceId} {
+        allow get: if isValidId(businessId) && isValidId(invoiceId) && isAdminOrOwner(businessId);
+        allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
+        allow write: if false;
+      }
     }
   }
 }

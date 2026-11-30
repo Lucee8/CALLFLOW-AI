@@ -34,13 +34,18 @@ export function getFirebaseClientConfig(): FirebaseClientConfig | null {
 }
 
 export const FIRESTORE_COLLECTIONS = {
+  users: 'users',
+  userMemberships: 'memberships',
   businesses: 'businesses',
   members: 'members',
-  phoneConfigs: 'phoneConfigs',
+  invitations: 'invitations',
+  phoneNumbers: 'phoneNumbers',
   templates: 'templates',
-  automationRules: 'automationRules',
-  callRecords: 'callRecords',
-  billing: 'billing',
-  users: 'users',
-  platform: 'platform',
+  automations: 'automations',
+  calls: 'calls',
+  contacts: 'contacts',
+  optInRecords: 'optInRecords',
+  analytics: 'analytics',
+  subscriptions: 'subscriptions',
+  invoices: 'invoices',
 } as const;
