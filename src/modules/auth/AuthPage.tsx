@@ -18,7 +18,7 @@ export type AuthScreenMode = 'login' | 'register' | 'reset';
 interface AuthPageProps {
   initialMode?: AuthScreenMode;
   redirectNotice?: string;
-  onAuthSuccess: () => void;
+  onAuthSuccess: (user: import('firebase/auth').User) => void;
   onBackToLanding: () => void;
 }
 
@@ -93,16 +93,15 @@ export function AuthPage({
 
     setSubmitting(true);
     try {
-      if (mode === 'login') {
-        await login(trimmedEmail, password);
-      } else {
-        await register({
-          fullName: fullName.trim(),
-          email: trimmedEmail,
-          password,
-        });
-      }
-      onAuthSuccess();
+      const signedInUser =
+        mode === 'login'
+          ? await login(trimmedEmail, password)
+          : await register({
+              fullName: fullName.trim(),
+              email: trimmedEmail,
+              password,
+            });
+      onAuthSuccess(signedInUser);
     } catch (err) {
       setErrorMessage(mapFirebaseAuthError(err));
     } finally {

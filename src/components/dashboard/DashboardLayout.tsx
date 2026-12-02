@@ -2,20 +2,26 @@ import { useState, type ReactNode } from 'react';
 import {
   ArrowLeft,
   BarChart3,
+  Building2,
+  Check,
+  ChevronDown,
+  Contact,
   CreditCard,
   FileText,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Phone,
   PhoneCall,
+  Plus,
   Settings,
   Users,
   Workflow,
   X,
-  Contact,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { useWorkspace } from '../../context/WorkspaceContext';
 import type { DashboardPageId, WorkspaceUiState } from '../../types/dashboard';
 
 export interface SidebarItem {
@@ -40,6 +46,7 @@ export const DASHBOARD_NAV_ITEMS: SidebarItem[] = [
 interface DashboardLayoutProps {
   activePage: DashboardPageId;
   onNavigate: (page: DashboardPageId) => void;
+  onCreateNewBusiness: () => void;
   onExitDashboard: () => void;
   businessName: string;
   businessId: string;
@@ -51,6 +58,7 @@ interface DashboardLayoutProps {
 export function DashboardLayout({
   activePage,
   onNavigate,
+  onCreateNewBusiness,
   onExitDashboard,
   businessName,
   businessId,
@@ -59,7 +67,16 @@ export function DashboardLayout({
   children,
 }: DashboardLayoutProps) {
   const { user, logout } = useAuth();
+  const {
+    memberships,
+    activeBusinessId,
+    activeRole,
+    loadingWorkspaces,
+    selectBusiness,
+  } = useWorkspace();
+
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [selectorOpen, setSelectorOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
   const currentItem =
@@ -68,6 +85,13 @@ export function DashboardLayout({
   function handleSelectPage(page: DashboardPageId) {
     onNavigate(page);
     setMobileDrawerOpen(false);
+  }
+
+  async function handleSelectWorkspace(targetId: string) {
+    setSelectorOpen(false);
+    if (targetId !== activeBusinessId) {
+      await selectBusiness(targetId);
+    }
   }
 
   async function handleSignOut() {
@@ -82,9 +106,9 @@ export function DashboardLayout({
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between bg-[#0B0F15]">
       <div>
-        {/* Brand & Tenant Header */}
-        <div className="border-b border-white/10 px-5 py-4">
-          <div className="flex items-center justify-between">
+        {/* Brand & Business Selector */}
+        <div className="border-b border-white/10 px-4 py-4">
+          <div className="flex items-center justify-between px-1">
             <span className="font-display text-base font-bold tracking-tight text-[#F3F6FA]">
               CALLFLOW
             </span>
@@ -97,11 +121,90 @@ export function DashboardLayout({
               <X className="h-4 w-4" />
             </button>
           </div>
-          <div className="mt-3 border-t border-white/10 pt-3">
-            <p className="truncate text-xs font-semibold text-[#E2E8F0]">{businessName}</p>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-[#64748B]">
-              {businessId}
-            </p>
+
+          {/* Multi-Tenant Business Selector */}
+          <div className="relative mt-3 border-t border-white/10 pt-3">
+            <button
+              type="button"
+              onClick={() => setSelectorOpen((prev) => !prev)}
+              aria-expanded={selectorOpen}
+              aria-label="Switch business workspace"
+              className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#10151D] px-3 py-2.5 text-left transition-colors hover:border-white/25 cursor-pointer"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <Building2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                  <p className="truncate text-xs font-semibold text-[#F3F6FA]">{businessName}</p>
+                </div>
+                <div className="mt-0.5 flex items-center justify-between gap-2">
+                  <p className="truncate font-mono text-[10px] text-[#64748B]">{businessId}</p>
+                  {activeRole && (
+                    <span className="shrink-0 font-mono text-[10px] uppercase text-emerald-400">
+                      {activeRole}
+                    </span>
+                  )}
+                </div>
+              </div>
+              {loadingWorkspaces ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-400" aria-hidden="true" />
+              ) : (
+                <ChevronDown
+                  className={`h-3.5 w-3.5 shrink-0 text-[#94A3B8] transition-transform ${
+                    selectorOpen ? 'rotate-180' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+
+            {selectorOpen && (
+              <div className="mt-1.5 rounded-lg border border-white/15 bg-[#090C10] p-1.5">
+                <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Authorized Workspaces ({memberships.length})
+                </p>
+                <div className="max-h-48 space-y-0.5 overflow-y-auto">
+                  {memberships.map((membership) => {
+                    const isSelected = membership.businessId === activeBusinessId;
+                    return (
+                      <button
+                        key={membership.businessId}
+                        type="button"
+                        onClick={() => void handleSelectWorkspace(membership.businessId)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'text-[#CBD5E1] hover:bg-white/5 hover:text-white'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-medium">{membership.businessName}</p>
+                          <p className="truncate font-mono text-[10px] text-[#64748B]">
+                            {membership.role} · {membership.businessId}
+                          </p>
+                        </div>
+                        {isSelected && (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-1.5 border-t border-white/10 pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectorOpen(false);
+                      setMobileDrawerOpen(false);
+                      onCreateNewBusiness();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-emerald-400 hover:bg-emerald-500/10 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>New Business Workspace</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -193,7 +296,7 @@ export function DashboardLayout({
         {/* Workspace Top Bar */}
         <header className="sticky top-0 z-30 border-b border-white/10 bg-[#090C10]/95 backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3 sm:px-6 lg:px-8">
-            <div className="flex items-center gap-3 min-w-0">
+            <div className="flex min-w-0 items-center gap-3">
               <button
                 type="button"
                 onClick={() => setMobileDrawerOpen(true)}
@@ -215,7 +318,7 @@ export function DashboardLayout({
             {/* Demo Mode Disclosure & UI State Switcher */}
             <div className="flex flex-wrap items-center gap-3">
               <span className="hidden text-xs text-[#94A3B8] xl:inline">
-                Sample Tenant Data · Live APIs Not Connected
+                Workspace Profile Persisted · Operational Modules Demo Content
               </span>
 
               <div

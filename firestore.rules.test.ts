@@ -51,7 +51,7 @@ beforeAll(async () => {
   const { host, port } = parseHostPort(
     process.env.FIRESTORE_EMULATOR_HOST,
     '127.0.0.1',
-    8080
+    8181
   );
 
   testEnv = await initializeTestEnvironment({
@@ -756,13 +756,39 @@ describe('CALLFLOW Firestore Security Rules (Stage 3.4)', () => {
         })
       );
 
-      // Allowed: link valid backend-verified optInRecord matching contact phoneE164, and later opt out
-      await assertSucceeds(
+      // Denied: clients cannot forge optInSource or optInVerifiedAt (even with whatsappOptIn: false or valid optInRecordId)
+      await assertFails(
+        setDoc(doc(agentDb, 'businesses', BIZ_A, 'contacts', 'cnt_forged_meta'), {
+          id: 'cnt_forged_meta',
+          businessId: BIZ_A,
+          fullName: 'Forged Consent Metadata',
+          phoneE164: '+919820012345',
+          city: 'Pune',
+          segment: 'Walk-in',
+          whatsappOptIn: true,
+          optInRecordId: 'optin_valid_rajesh',
+          optInSource: 'signed_consent_upload',
+          optInVerifiedAt: serverTimestamp(),
+          notes: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
         updateDoc(doc(agentDb, 'businesses', BIZ_A, 'contacts', 'cnt_rajesh'), {
           whatsappOptIn: true,
           optInRecordId: 'optin_valid_rajesh',
           optInSource: 'whatsapp_inbound_keyword',
           optInVerifiedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Allowed: link valid backend-verified optInRecord matching contact phoneE164 without forging metadata, and later opt out
+      await assertSucceeds(
+        updateDoc(doc(agentDb, 'businesses', BIZ_A, 'contacts', 'cnt_rajesh'), {
+          whatsappOptIn: true,
+          optInRecordId: 'optin_valid_rajesh',
           updatedAt: serverTimestamp(),
         })
       );
@@ -776,8 +802,13 @@ describe('CALLFLOW Firestore Security Rules (Stage 3.4)', () => {
   });
 
   describe('6. Membership lifecycle, atomic sync, invitations & businessHours validation', () => {
-    it('enforces atomic batch creation of business + owner member + user membership index and validates businessHours', async () => {
-      const userDb = testEnv.authenticatedContext('uid_new_founder').firestore();
+    it('enforces verified email and atomic batch creation of business + owner member + user membership index and validates businessHours', async () => {
+      const userDb = testEnv
+        .authenticatedContext('uid_new_founder', {
+          email: 'founder@clinic.in',
+          email_verified: true,
+        })
+        .firestore();
 
       // Invalid businessHours entry rejected
       const badHoursBatch = writeBatch(userDb);
@@ -926,8 +957,61 @@ describe('CALLFLOW Firestore Security Rules (Stage 3.4)', () => {
     });
 
     it('supports secure invitation acceptance for both UID-targeted and verified email invitations', async () => {
-      // 1) UID-targeted invited user accepts without role escalation
-      const invitedUidDb = testEnv.authenticatedContext(UID_INVITED_UID).firestore();
+      // 1) UID-targeted invited user must have verified matching email and cannot escalate role
+      const unverifiedInvitedUidDb = testEnv
+        .authenticatedContext(UID_INVITED_UID, {
+          email: 'newagent@aaravdental.in',
+          email_verified: false,
+        })
+        .firestore();
+      const unverifiedUidBatch = writeBatch(unverifiedInvitedUidDb);
+      unverifiedUidBatch.update(
+        doc(unverifiedInvitedUidDb, 'businesses', BIZ_A, 'members', UID_INVITED_UID),
+        {
+          status: 'active',
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }
+      );
+      unverifiedUidBatch.update(
+        doc(unverifiedInvitedUidDb, 'users', UID_INVITED_UID, 'memberships', BIZ_A),
+        {
+          status: 'active',
+          updatedAt: serverTimestamp(),
+        }
+      );
+      await assertFails(unverifiedUidBatch.commit());
+
+      const wrongEmailInvitedUidDb = testEnv
+        .authenticatedContext(UID_INVITED_UID, {
+          email: 'wrong@aaravdental.in',
+          email_verified: true,
+        })
+        .firestore();
+      const wrongEmailUidBatch = writeBatch(wrongEmailInvitedUidDb);
+      wrongEmailUidBatch.update(
+        doc(wrongEmailInvitedUidDb, 'businesses', BIZ_A, 'members', UID_INVITED_UID),
+        {
+          status: 'active',
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }
+      );
+      wrongEmailUidBatch.update(
+        doc(wrongEmailInvitedUidDb, 'users', UID_INVITED_UID, 'memberships', BIZ_A),
+        {
+          status: 'active',
+          updatedAt: serverTimestamp(),
+        }
+      );
+      await assertFails(wrongEmailUidBatch.commit());
+
+      const invitedUidDb = testEnv
+        .authenticatedContext(UID_INVITED_UID, {
+          email: 'newagent@aaravdental.in',
+          email_verified: true,
+        })
+        .firestore();
 
       // Cannot escalate role from agent -> admin while accepting
       const escalateBatch = writeBatch(invitedUidDb);
@@ -944,7 +1028,7 @@ describe('CALLFLOW Firestore Security Rules (Stage 3.4)', () => {
       });
       await assertFails(escalateBatch.commit());
 
-      // Valid atomic acceptance succeeds
+      // Valid verified atomic acceptance succeeds
       const acceptUidBatch = writeBatch(invitedUidDb);
       acceptUidBatch.update(doc(invitedUidDb, 'businesses', BIZ_A, 'members', UID_INVITED_UID), {
         status: 'active',
@@ -1103,6 +1187,1269 @@ describe('CALLFLOW Firestore Security Rules (Stage 3.4)', () => {
           updatedAt: serverTimestamp(),
         })
       );
+    });
+  });
+
+  describe('8. Stage 3.5 Business Onboarding & Email Verification Enforcement', () => {
+    it('blocks unverified users from creating a business workspace while allowing base user profile creation', async () => {
+      const uid = 'uid_unverified_signup';
+      const unverifiedDb = testEnv
+        .authenticatedContext(uid, { email: 'unverified@clinic.in', email_verified: false })
+        .firestore();
+
+      // Base user profile write succeeds without passwords or roles
+      await assertSucceeds(
+        setDoc(doc(unverifiedDb, 'users', uid), {
+          uid,
+          email: 'unverified@clinic.in',
+          displayName: 'New User',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Attempting atomic business workspace creation while email_verified == false fails
+      const unverifiedBizBatch = writeBatch(unverifiedDb);
+      unverifiedBizBatch.set(doc(unverifiedDb, 'businesses', 'biz_unverified'), {
+        id: 'biz_unverified',
+        ownerUid: uid,
+        accountStatus: 'active',
+        name: 'Unverified Clinic',
+        industry: 'Healthcare & Clinics',
+        businessEmail: 'desk@clinic.in',
+        address: 'MG Road',
+        city: 'Pune',
+        state: 'Maharashtra',
+        pinCode: '411001',
+        country: 'India',
+        timezone: 'Asia/Kolkata',
+        supportPhoneE164: '+919820011223',
+        businessHours: VALID_HOURS,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      unverifiedBizBatch.set(doc(unverifiedDb, 'businesses', 'biz_unverified', 'members', uid), {
+        uid,
+        businessId: 'biz_unverified',
+        email: 'unverified@clinic.in',
+        fullName: 'New User',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: uid,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      unverifiedBizBatch.set(doc(unverifiedDb, 'users', uid, 'memberships', 'biz_unverified'), {
+        businessId: 'biz_unverified',
+        businessName: 'Unverified Clinic',
+        uid,
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(unverifiedBizBatch.commit());
+    });
+
+    it('allows verified users to atomically create workspaces with onboarding fields, switch between multiple authorized businesses, and still blocks privilege escalation or cross-tenant reads', async () => {
+      const uid = 'uid_verified_onboarding';
+      const verifiedDb = testEnv
+        .authenticatedContext(uid, { email: 'founder@sunrise.in', email_verified: true })
+        .firestore();
+
+      await assertSucceeds(
+        setDoc(doc(verifiedDb, 'users', uid), {
+          uid,
+          email: 'founder@sunrise.in',
+          displayName: 'Sunrise Founder',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Cannot assign another user as owner or inject extra admin during onboarding batch
+      const spoofOwnerBatch = writeBatch(verifiedDb);
+      spoofOwnerBatch.set(doc(verifiedDb, 'businesses', 'biz_spoof_owner'), {
+        id: 'biz_spoof_owner',
+        ownerUid: UID_OUTSIDER,
+        accountStatus: 'active',
+        name: 'Spoofed Clinic',
+        industry: 'Healthcare & Clinics',
+        city: 'Pune',
+        state: 'Maharashtra',
+        timezone: 'Asia/Kolkata',
+        supportPhoneE164: '+919820011223',
+        businessHours: VALID_HOURS,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      spoofOwnerBatch.set(doc(verifiedDb, 'businesses', 'biz_spoof_owner', 'members', uid), {
+        uid,
+        businessId: 'biz_spoof_owner',
+        email: 'founder@sunrise.in',
+        fullName: 'Sunrise Founder',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: uid,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      spoofOwnerBatch.set(doc(verifiedDb, 'users', uid, 'memberships', 'biz_spoof_owner'), {
+        businessId: 'biz_spoof_owner',
+        businessName: 'Spoofed Clinic',
+        uid,
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(spoofOwnerBatch.commit());
+
+      // Create first business workspace with full Stage 3.5 fields & atomic user defaultBusinessId update
+      const createBiz1 = writeBatch(verifiedDb);
+      createBiz1.set(doc(verifiedDb, 'businesses', 'biz_sunrise_pune'), {
+        id: 'biz_sunrise_pune',
+        ownerUid: uid,
+        accountStatus: 'active',
+        name: 'Sunrise Dental Pune',
+        industry: 'Dental & Diagnostics',
+        businessEmail: 'care@sunrise.in',
+        address: '402 FC Road, Shivajinagar',
+        city: 'Pune',
+        state: 'Maharashtra',
+        pinCode: '411004',
+        country: 'India',
+        timezone: 'Asia/Kolkata',
+        websiteUrl: 'https://sunrise.in',
+        supportPhoneE164: '+919820011223',
+        businessHours: VALID_HOURS,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createBiz1.set(doc(verifiedDb, 'businesses', 'biz_sunrise_pune', 'members', uid), {
+        uid,
+        businessId: 'biz_sunrise_pune',
+        email: 'founder@sunrise.in',
+        fullName: 'Sunrise Founder',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: uid,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createBiz1.set(doc(verifiedDb, 'users', uid, 'memberships', 'biz_sunrise_pune'), {
+        businessId: 'biz_sunrise_pune',
+        businessName: 'Sunrise Dental Pune',
+        uid,
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createBiz1.update(doc(verifiedDb, 'users', uid), {
+        defaultBusinessId: 'biz_sunrise_pune',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(createBiz1.commit());
+
+      // Create second business workspace with an editable non-IST timezone
+      const createBiz2 = writeBatch(verifiedDb);
+      createBiz2.set(doc(verifiedDb, 'businesses', 'biz_sunrise_dubai'), {
+        id: 'biz_sunrise_dubai',
+        ownerUid: uid,
+        accountStatus: 'active',
+        name: 'Sunrise Aesthetics Dubai',
+        industry: 'Healthcare & Clinics',
+        city: 'Dubai',
+        state: 'Dubai',
+        country: 'UAE',
+        timezone: 'Asia/Dubai',
+        supportPhoneE164: '+971501234567',
+        businessHours: VALID_HOURS,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createBiz2.set(doc(verifiedDb, 'businesses', 'biz_sunrise_dubai', 'members', uid), {
+        uid,
+        businessId: 'biz_sunrise_dubai',
+        email: 'founder@sunrise.in',
+        fullName: 'Sunrise Founder',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: uid,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createBiz2.set(doc(verifiedDb, 'users', uid, 'memberships', 'biz_sunrise_dubai'), {
+        businessId: 'biz_sunrise_dubai',
+        businessName: 'Sunrise Aesthetics Dubai',
+        uid,
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(createBiz2.commit());
+
+      // Verified user discovers both authorized workspaces and reads both profiles
+      const membershipsSnap = await assertSucceeds(
+        getDocs(collection(verifiedDb, 'users', uid, 'memberships'))
+      );
+      if (membershipsSnap.size !== 2) {
+        throw new Error(`Expected 2 memberships, got ${membershipsSnap.size}`);
+      }
+      await assertSucceeds(getDoc(doc(verifiedDb, 'businesses', 'biz_sunrise_pune')));
+      await assertSucceeds(getDoc(doc(verifiedDb, 'businesses', 'biz_sunrise_dubai')));
+
+      // Cross-tenant & suspended workspace remain blocked
+      await assertFails(getDoc(doc(verifiedDb, 'businesses', BIZ_A)));
+      await assertFails(getDoc(doc(verifiedDb, 'businesses', BIZ_B)));
+      await assertFails(getDoc(doc(verifiedDb, 'businesses', BIZ_SUSPENDED)));
+
+      // Full 7-day businessHours 4-document batch matching OnboardingWizardPage
+      const sevenDayHours = [
+        { dayOfWeek: 1, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 2, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 3, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 4, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 5, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 6, isOpen: true, openTime: '09:00', closeTime: '19:00' },
+        { dayOfWeek: 0, isOpen: false, openTime: '00:00', closeTime: '00:00' },
+      ];
+      const fullWizardBatch = writeBatch(verifiedDb);
+      fullWizardBatch.set(doc(verifiedDb, 'businesses', 'biz_wizard_7day'), {
+        id: 'biz_wizard_7day',
+        ownerUid: uid,
+        accountStatus: 'active',
+        name: 'Wizard 7 Day Clinic',
+        industry: 'Healthcare & Clinics',
+        businessEmail: 'wizard@sunrise.in',
+        address: '101 Residency Road',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        pinCode: '560025',
+        country: 'India',
+        timezone: 'Asia/Kolkata',
+        websiteUrl: 'https://sunrise.in',
+        supportPhoneE164: '+918040001234',
+        businessHours: sevenDayHours,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      fullWizardBatch.set(doc(verifiedDb, 'businesses', 'biz_wizard_7day', 'members', uid), {
+        uid,
+        businessId: 'biz_wizard_7day',
+        email: 'founder@sunrise.in',
+        fullName: 'Sunrise Founder',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: uid,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      fullWizardBatch.set(doc(verifiedDb, 'users', uid, 'memberships', 'biz_wizard_7day'), {
+        businessId: 'biz_wizard_7day',
+        businessName: 'Wizard 7 Day Clinic',
+        uid,
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      fullWizardBatch.update(doc(verifiedDb, 'users', uid), {
+        defaultBusinessId: 'biz_wizard_7day',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(fullWizardBatch.commit());
+    });
+  });
+
+  describe('9. Final Security Patch Regression Suite', () => {
+    it('restricts admin/owner direct member creation to invited status, blocks admin invite activation bypass, and prevents role escalation or owner replacement', async () => {
+      const adminDb = testEnv.authenticatedContext(UID_ADMIN).firestore();
+      const targetUid = 'uid_new_direct_invite';
+
+      // Cannot directly create an active membership (must be invited first)
+      const directActiveBatch = writeBatch(adminDb);
+      directActiveBatch.set(doc(adminDb, 'businesses', BIZ_A, 'members', targetUid), {
+        uid: targetUid,
+        businessId: BIZ_A,
+        email: 'direct@aaravdental.in',
+        fullName: 'Direct Staff',
+        role: 'agent',
+        status: 'active',
+        invitedByUid: UID_ADMIN,
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      directActiveBatch.set(doc(adminDb, 'users', targetUid, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: 'Aarav Dental Studio',
+        uid: targetUid,
+        role: 'agent',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(directActiveBatch.commit());
+
+      // Non-owner admin cannot create an admin membership or escalate self to admin/owner
+      const createAdminByAdminBatch = writeBatch(adminDb);
+      createAdminByAdminBatch.set(doc(adminDb, 'businesses', BIZ_A, 'members', targetUid), {
+        uid: targetUid,
+        businessId: BIZ_A,
+        email: 'newadmin@aaravdental.in',
+        fullName: 'Rogue Admin',
+        role: 'admin',
+        status: 'invited',
+        invitedByUid: UID_ADMIN,
+        invitedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createAdminByAdminBatch.set(doc(adminDb, 'users', targetUid, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: 'Aarav Dental Studio',
+        uid: targetUid,
+        role: 'admin',
+        status: 'invited',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(createAdminByAdminBatch.commit());
+
+      // Cannot overwrite or replace business owner
+      const replaceOwnerBatch = writeBatch(adminDb);
+      replaceOwnerBatch.update(doc(adminDb, 'businesses', BIZ_A, 'members', UID_OWNER), {
+        role: 'agent',
+        updatedAt: serverTimestamp(),
+      });
+      replaceOwnerBatch.update(doc(adminDb, 'users', UID_OWNER, 'memberships', BIZ_A), {
+        role: 'agent',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(replaceOwnerBatch.commit());
+
+      // Admin creating a manager in 'invited' state succeeds
+      const validInviteBatch = writeBatch(adminDb);
+      validInviteBatch.set(doc(adminDb, 'businesses', BIZ_A, 'members', targetUid), {
+        uid: targetUid,
+        businessId: BIZ_A,
+        email: 'direct@aaravdental.in',
+        fullName: 'Direct Staff',
+        role: 'manager',
+        status: 'invited',
+        invitedByUid: UID_ADMIN,
+        invitedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      validInviteBatch.set(doc(adminDb, 'users', targetUid, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: 'Aarav Dental Studio',
+        uid: targetUid,
+        role: 'manager',
+        status: 'invited',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(validInviteBatch.commit());
+
+      // Admin CANNOT activate an 'invited' member directly (activation must go through verified user acceptance)
+      const adminActivateBatch = writeBatch(adminDb);
+      adminActivateBatch.update(doc(adminDb, 'businesses', BIZ_A, 'members', targetUid), {
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+      adminActivateBatch.update(doc(adminDb, 'users', targetUid, 'memberships', BIZ_A), {
+        status: 'active',
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(adminActivateBatch.commit());
+    });
+
+    it('blocks enabling automations referencing inactive or disconnected phones while allowing disabled draft automations', async () => {
+      const managerDb = testEnv.authenticatedContext(UID_MANAGER).firestore();
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const ts = Timestamp.now();
+        await setDoc(doc(db, 'businesses', BIZ_A, 'phoneNumbers', 'ph_inactive'), {
+          id: 'ph_inactive',
+          businessId: BIZ_A,
+          label: 'Paused Line',
+          virtualNumberE164: '+912067214901',
+          provider: 'exotel',
+          connectionState: 'webhook_configured',
+          assignedDesk: 'Backup',
+          isActive: false,
+          callsLast30Days: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await setDoc(doc(db, 'businesses', BIZ_A, 'phoneNumbers', 'ph_disconnected'), {
+          id: 'ph_disconnected',
+          businessId: BIZ_A,
+          label: 'Unconfigured Line',
+          virtualNumberE164: '+912067214902',
+          provider: 'exotel',
+          connectionState: 'not_connected',
+          assignedDesk: 'Overflow',
+          isActive: true,
+          callsLast30Days: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      });
+
+      // Enabled automation referencing inactive phone fails
+      await assertFails(
+        setDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_inactive_ph'), {
+          id: 'rule_inactive_ph',
+          businessId: BIZ_A,
+          name: 'Inactive Phone Rule',
+          isEnabled: true,
+          triggerOutcomes: ['missed'],
+          phoneConfigIds: ['ph_inactive'],
+          templateId: 'tpl_approved',
+          delaySeconds: 5,
+          cooldownMinutes: 60,
+          onlyOutsideBusinessHours: false,
+          createdByUid: UID_MANAGER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Enabled automation referencing disconnected phone fails
+      await assertFails(
+        setDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_disconnected_ph'), {
+          id: 'rule_disconnected_ph',
+          businessId: BIZ_A,
+          name: 'Disconnected Phone Rule',
+          isEnabled: true,
+          triggerOutcomes: ['missed'],
+          phoneConfigIds: ['ph_main', 'ph_disconnected'],
+          templateId: 'tpl_approved',
+          delaySeconds: 5,
+          cooldownMinutes: 60,
+          onlyOutsideBusinessHours: false,
+          createdByUid: UID_MANAGER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Disabled draft automation referencing inactive/disconnected phones succeeds
+      await assertSucceeds(
+        setDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_disabled_draft'), {
+          id: 'rule_disabled_draft',
+          businessId: BIZ_A,
+          name: 'Draft Rule For Pending Line',
+          isEnabled: false,
+          triggerOutcomes: ['missed'],
+          phoneConfigIds: ['ph_inactive', 'ph_disconnected'],
+          templateId: 'tpl_approved',
+          delaySeconds: 5,
+          cooldownMinutes: 60,
+          onlyOutsideBusinessHours: false,
+          createdByUid: UID_MANAGER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Enabling that draft while phone is still disconnected fails
+      await assertFails(
+        updateDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_disabled_draft'), {
+          isEnabled: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('rejects duplicate dayOfWeek and invalid businessHours entries on create and update', async () => {
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const founderDb = testEnv
+        .authenticatedContext('uid_hours_founder', {
+          email: 'hours@clinic.in',
+          email_verified: true,
+        })
+        .firestore();
+
+      // Duplicate dayOfWeek on onboarding create fails
+      const dupHoursBatch = writeBatch(founderDb);
+      dupHoursBatch.set(doc(founderDb, 'businesses', 'biz_dup_hours'), {
+        id: 'biz_dup_hours',
+        ownerUid: 'uid_hours_founder',
+        accountStatus: 'active',
+        name: 'Duplicate Hours Clinic',
+        industry: 'Healthcare',
+        city: 'Pune',
+        state: 'Maharashtra',
+        timezone: 'Asia/Kolkata',
+        supportPhoneE164: '+912067111111',
+        businessHours: [
+          { dayOfWeek: 1, isOpen: true, openTime: '09:00', closeTime: '18:00' },
+          { dayOfWeek: 1, isOpen: true, openTime: '10:00', closeTime: '19:00' },
+        ],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      dupHoursBatch.set(doc(founderDb, 'businesses', 'biz_dup_hours', 'members', 'uid_hours_founder'), {
+        uid: 'uid_hours_founder',
+        businessId: 'biz_dup_hours',
+        email: 'hours@clinic.in',
+        fullName: 'Hours Founder',
+        role: 'owner',
+        status: 'active',
+        invitedByUid: 'uid_hours_founder',
+        invitedAt: serverTimestamp(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      dupHoursBatch.set(doc(founderDb, 'users', 'uid_hours_founder', 'memberships', 'biz_dup_hours'), {
+        businessId: 'biz_dup_hours',
+        businessName: 'Duplicate Hours Clinic',
+        uid: 'uid_hours_founder',
+        role: 'owner',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(dupHoursBatch.commit());
+
+      // Duplicate dayOfWeek on business update fails
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          businessHours: [
+            { dayOfWeek: 1, isOpen: true, openTime: '09:00', closeTime: '18:00' },
+            { dayOfWeek: 2, isOpen: true, openTime: '09:00', closeTime: '18:00' },
+            { dayOfWeek: 2, isOpen: false, openTime: '00:00', closeTime: '00:00' },
+          ],
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Invalid businessHours time format on update fails
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          businessHours: [{ dayOfWeek: 1, isOpen: true, openTime: '09:65', closeTime: '18:00' }],
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('enforces active canonical membership and active business when defaultBusinessId changes while preserving updates without a default business', async () => {
+      const noDefaultUid = 'uid_no_default_yet';
+      const noDefaultDb = testEnv.authenticatedContext(noDefaultUid).firestore();
+
+      // Creating and updating user profile without defaultBusinessId continues to work
+      await assertSucceeds(
+        setDoc(doc(noDefaultDb, 'users', noDefaultUid), {
+          uid: noDefaultUid,
+          email: 'nodefault@clinic.in',
+          displayName: 'Pre Onboarding User',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(noDefaultDb, 'users', noDefaultUid), {
+          displayName: 'Updated Display Name',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Setting defaultBusinessId to unauthorized tenant fails
+      await assertFails(
+        updateDoc(doc(noDefaultDb, 'users', noDefaultUid), {
+          defaultBusinessId: BIZ_A,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Invited (non-active) member cannot set defaultBusinessId
+      const invitedDb = testEnv.authenticatedContext(UID_INVITED_UID).firestore();
+      await assertFails(
+        setDoc(doc(invitedDb, 'users', UID_INVITED_UID), {
+          uid: UID_INVITED_UID,
+          email: 'newagent@aaravdental.in',
+          displayName: 'Invited User',
+          defaultBusinessId: BIZ_A,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Suspended member cannot set defaultBusinessId
+      const suspendedMemberDb = testEnv.authenticatedContext(UID_SUSPENDED_MEMBER).firestore();
+      await assertFails(
+        setDoc(doc(suspendedMemberDb, 'users', UID_SUSPENDED_MEMBER), {
+          uid: UID_SUSPENDED_MEMBER,
+          email: 'suspended@aaravdental.in',
+          displayName: 'Suspended Staff',
+          defaultBusinessId: BIZ_A,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Owner cannot set defaultBusinessId to a suspended business
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      await assertSucceeds(
+        setDoc(doc(ownerDb, 'users', UID_OWNER), {
+          uid: UID_OWNER,
+          email: 'owner@aaravdental.in',
+          displayName: 'Dr. Aarav Kulkarni',
+          defaultBusinessId: BIZ_A,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(ownerDb, 'users', UID_OWNER), {
+          defaultBusinessId: BIZ_SUSPENDED,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Updating displayName without changing existing defaultBusinessId succeeds
+      await assertSucceeds(
+        updateDoc(doc(ownerDb, 'users', UID_OWNER), {
+          displayName: 'Dr. Aarav K.',
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('blocks forging optInSource/optInVerifiedAt when whatsappOptIn is false and restricts email-based invite reads to pending invites', async () => {
+      const agentDb = testEnv.authenticatedContext(UID_AGENT).firestore();
+
+      // Cannot include optInSource / optInVerifiedAt / optInRecordId when whatsappOptIn is false
+      await assertFails(
+        setDoc(doc(agentDb, 'businesses', BIZ_A, 'contacts', 'cnt_false_forged_meta'), {
+          id: 'cnt_false_forged_meta',
+          businessId: BIZ_A,
+          fullName: 'Metadata Forger',
+          phoneE164: '+919800001122',
+          city: 'Pune',
+          segment: 'Walk-in',
+          whatsappOptIn: false,
+          optInSource: 'web_form_otp',
+          optInVerifiedAt: serverTimestamp(),
+          notes: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Cannot update optInVerifiedAt / optInSource on existing contact
+      await assertFails(
+        updateDoc(doc(agentDb, 'businesses', BIZ_A, 'contacts', 'cnt_rajesh'), {
+          optInSource: 'ivr_dtmf_consent',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Email-based invitee can read pending invite, but NOT revoked or accepted invites
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const ts = Timestamp.now();
+        await setDoc(doc(db, 'businesses', BIZ_A, 'invitations', 'inv_priya_revoked'), {
+          id: 'inv_priya_revoked',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'priya@aaravdental.in',
+          fullName: 'Priya Deshpande',
+          role: 'manager',
+          status: 'revoked',
+          invitedByUid: UID_ADMIN,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await setDoc(doc(db, 'businesses', BIZ_A, 'invitations', 'inv_priya_accepted'), {
+          id: 'inv_priya_accepted',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'priya@aaravdental.in',
+          fullName: 'Priya Deshpande',
+          role: 'manager',
+          status: 'accepted',
+          invitedByUid: UID_ADMIN,
+          acceptedByUid: UID_INVITED_EMAIL,
+          createdAt: ts,
+          acceptedAt: ts,
+          updatedAt: ts,
+        });
+      });
+
+      const verifiedPriyaDb = testEnv
+        .authenticatedContext(UID_INVITED_EMAIL, {
+          email: 'priya@aaravdental.in',
+          email_verified: true,
+        })
+        .firestore();
+      await assertSucceeds(getDoc(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya')));
+      await assertFails(getDoc(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya_revoked')));
+      await assertFails(getDoc(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya_accepted')));
+    });
+  });
+
+  describe('10. Stage 3.7A Expression-Budget Optimization Regression Suite', () => {
+    const SEVEN_DAY_HOURS = [
+      { dayOfWeek: 0, isOpen: false, openTime: '00:00', closeTime: '00:00' },
+      { dayOfWeek: 1, isOpen: true, openTime: '09:00', closeTime: '19:30' },
+      { dayOfWeek: 2, isOpen: true, openTime: '09:00', closeTime: '19:30' },
+      { dayOfWeek: 3, isOpen: true, openTime: '09:00', closeTime: '19:30' },
+      { dayOfWeek: 4, isOpen: true, openTime: '09:00', closeTime: '19:30' },
+      { dayOfWeek: 5, isOpen: true, openTime: '09:00', closeTime: '19:30' },
+      { dayOfWeek: 6, isOpen: true, openTime: '10:00', closeTime: '16:00' },
+    ];
+
+    it('Test A: allows authorized owner and admin to update simple and full profile fields on an active 7-day business', async () => {
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        await updateDoc(doc(ctx.firestore(), 'businesses', BIZ_A), {
+          businessHours: SEVEN_DAY_HOURS,
+        });
+      });
+
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const adminDb = testEnv.authenticatedContext(UID_ADMIN).firestore();
+
+      // Single-field update (city) by owner on a 7-day active business
+      await assertSucceeds(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          city: 'Bengaluru',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Full profile + 7-day businessHours update by admin on the active business
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'businesses', BIZ_A), {
+          name: 'Aarav Dental Studio Indiranagar',
+          legalName: 'Aarav Dental Care Pvt Ltd',
+          gstin: '27AABCU9603R1ZM',
+          industry: 'Healthcare & Dental',
+          businessEmail: 'care@aaravdental.in',
+          address: '100 Feet Road, Indiranagar',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          pinCode: '560038',
+          country: 'India',
+          timezone: 'Asia/Kolkata',
+          websiteUrl: 'https://aaravdental.in',
+          supportPhoneE164: '+918041234567',
+          businessHours: SEVEN_DAY_HOURS,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Subsequent single-field update by admin after full profile update
+      await assertSucceeds(
+        updateDoc(doc(adminDb, 'businesses', BIZ_A), {
+          city: 'Mumbai',
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('Test B: allows creating disabled and enabling an automation referencing 5 active webhook_configured phones and an approved template', async () => {
+      const fivePhoneIds = ['ph_01', 'ph_02', 'ph_03', 'ph_04', 'ph_05'];
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const ts = Timestamp.now();
+        for (let i = 0; i < fivePhoneIds.length; i++) {
+          const phoneId = fivePhoneIds[i];
+          await setDoc(doc(db, 'businesses', BIZ_A, 'phoneNumbers', phoneId), {
+            id: phoneId,
+            businessId: BIZ_A,
+            label: `Clinic Desk ${i + 1}`,
+            virtualNumberE164: `+91206721491${i}`,
+            provider: 'exotel',
+            providerNumberId: `exo_5p_${i}`,
+            webhookEndpointId: `wh_5p_${i}`,
+            webhookConfigVerified: true,
+            connectionState: 'webhook_configured',
+            assignedDesk: `Desk ${i + 1}`,
+            isActive: true,
+            callsLast30Days: 10,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        }
+      });
+
+      const managerDb = testEnv.authenticatedContext(UID_MANAGER).firestore();
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+
+      // Create disabled automation referencing all 5 active webhook_configured phones
+      await assertSucceeds(
+        setDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_five_phones'), {
+          id: 'rule_five_phones',
+          businessId: BIZ_A,
+          name: 'Five Line Missed Call Rule',
+          isEnabled: false,
+          triggerOutcomes: ['missed', 'after_hours'],
+          phoneConfigIds: fivePhoneIds,
+          templateId: 'tpl_approved',
+          delaySeconds: 10,
+          cooldownMinutes: 120,
+          onlyOutsideBusinessHours: false,
+          createdByUid: UID_MANAGER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Enable the 5-phone automation via updateDoc
+      await assertSucceeds(
+        updateDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_five_phones'), {
+          isEnabled: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Direct enabled create with 5 ready phones + approved template also succeeds
+      await assertSucceeds(
+        setDoc(doc(ownerDb, 'businesses', BIZ_A, 'automations', 'rule_five_phones_direct'), {
+          id: 'rule_five_phones_direct',
+          businessId: BIZ_A,
+          name: 'Five Line Direct Enabled Rule',
+          isEnabled: true,
+          triggerOutcomes: ['missed', 'busy', 'voicemail'],
+          phoneConfigIds: fivePhoneIds,
+          templateId: 'tpl_approved',
+          delaySeconds: 5,
+          cooldownMinutes: 60,
+          onlyOutsideBusinessHours: true,
+          createdByUid: UID_OWNER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('preserves RBAC, tenant isolation, suspension blocking, and field/reference integrity under 7-day and 5-phone rules', async () => {
+      const fivePhoneIdsWithOneBad = ['ph_01', 'ph_02', 'ph_03', 'ph_04', 'ph_not_ready'];
+
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const ts = Timestamp.now();
+        await updateDoc(doc(db, 'businesses', BIZ_A), {
+          businessHours: SEVEN_DAY_HOURS,
+        });
+        for (let i = 0; i < 4; i++) {
+          const phoneId = `ph_0${i + 1}`;
+          await setDoc(doc(db, 'businesses', BIZ_A, 'phoneNumbers', phoneId), {
+            id: phoneId,
+            businessId: BIZ_A,
+            label: `Active Line ${i + 1}`,
+            virtualNumberE164: `+91206721492${i}`,
+            provider: 'exotel',
+            connectionState: 'webhook_configured',
+            isActive: true,
+            callsLast30Days: 0,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        }
+        await setDoc(doc(db, 'businesses', BIZ_A, 'phoneNumbers', 'ph_not_ready'), {
+          id: 'ph_not_ready',
+          businessId: BIZ_A,
+          label: 'Pending Webhook Line',
+          virtualNumberE164: '+912067214929',
+          provider: 'exotel',
+          connectionState: 'not_connected',
+          isActive: true,
+          callsLast30Days: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        await setDoc(doc(db, 'businesses', BIZ_A, 'automations', 'rule_draft_one_bad'), {
+          id: 'rule_draft_one_bad',
+          businessId: BIZ_A,
+          name: 'Draft With 1 Unready Phone',
+          isEnabled: false,
+          triggerOutcomes: ['missed'],
+          phoneConfigIds: fivePhoneIdsWithOneBad,
+          templateId: 'tpl_approved',
+          delaySeconds: 5,
+          cooldownMinutes: 60,
+          onlyOutsideBusinessHours: false,
+          createdByUid: UID_MANAGER,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      });
+
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const managerDb = testEnv.authenticatedContext(UID_MANAGER).firestore();
+      const outsiderDb = testEnv.authenticatedContext(UID_OUTSIDER).firestore();
+
+      // Rejects duplicate dayOfWeek in 7-day businessHours update
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          businessHours: [
+            ...SEVEN_DAY_HOURS.slice(0, 6),
+            { dayOfWeek: 1, isOpen: true, openTime: '10:00', closeTime: '16:00' },
+          ],
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects invalid time format in 7-day businessHours update
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          businessHours: [
+            ...SEVEN_DAY_HOURS.slice(0, 6),
+            { dayOfWeek: 6, isOpen: true, openTime: '25:00', closeTime: '16:00' },
+          ],
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects immutable accountStatus modification
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A), {
+          accountStatus: 'suspended',
+          city: 'Nagpur',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects non-admin/non-owner and cross-tenant business profile updates
+      await assertFails(
+        updateDoc(doc(managerDb, 'businesses', BIZ_A), {
+          city: 'Nagpur',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(outsiderDb, 'businesses', BIZ_A), {
+          city: 'Nagpur',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects suspended business updates even by its owner
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_SUSPENDED), {
+          city: 'Pune',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects enabling 5-phone automation when 1 of 5 phones is not webhook_configured
+      await assertFails(
+        updateDoc(doc(managerDb, 'businesses', BIZ_A, 'automations', 'rule_draft_one_bad'), {
+          isEnabled: true,
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+  });
+
+  describe('11. Stage 4.1 Real Team Management & Invitation Acceptance Suite', () => {
+    it('allows owner and admin to view team & invitations, blocks manager/agent PII listing and management, and enforces cross-tenant denial', async () => {
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const adminDb = testEnv.authenticatedContext(UID_ADMIN).firestore();
+      const managerDb = testEnv.authenticatedContext(UID_MANAGER).firestore();
+      const agentDb = testEnv.authenticatedContext(UID_AGENT).firestore();
+      const outsiderDb = testEnv.authenticatedContext(UID_OUTSIDER).firestore();
+
+      // Owner and Admin can view team members and invitations
+      await assertSucceeds(getDocs(collection(ownerDb, 'businesses', BIZ_A, 'members')));
+      await assertSucceeds(getDocs(collection(ownerDb, 'businesses', BIZ_A, 'invitations')));
+      await assertSucceeds(getDocs(collection(adminDb, 'businesses', BIZ_A, 'members')));
+      await assertSucceeds(getDocs(collection(adminDb, 'businesses', BIZ_A, 'invitations')));
+
+      // Manager and Agent can read their own member record, NOT list teammate PII or invitations
+      await assertSucceeds(getDoc(doc(managerDb, 'businesses', BIZ_A, 'members', UID_MANAGER)));
+      await assertSucceeds(getDoc(doc(agentDb, 'businesses', BIZ_A, 'members', UID_AGENT)));
+      await assertFails(getDocs(collection(managerDb, 'businesses', BIZ_A, 'members')));
+      await assertFails(getDocs(collection(managerDb, 'businesses', BIZ_A, 'invitations')));
+      await assertFails(getDocs(collection(agentDb, 'businesses', BIZ_A, 'members')));
+      await assertFails(getDocs(collection(agentDb, 'businesses', BIZ_A, 'invitations')));
+
+      // Manager and Agent cannot invite or modify team members
+      await assertFails(
+        setDoc(doc(managerDb, 'businesses', BIZ_A, 'invitations', 'inv_mgr_denied'), {
+          id: 'inv_mgr_denied',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'unauthorized@aaravdental.in',
+          fullName: 'Denied Invite',
+          role: 'agent',
+          status: 'pending',
+          invitedByUid: UID_MANAGER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(agentDb, 'businesses', BIZ_A, 'invitations', 'inv_agent_denied'), {
+          id: 'inv_agent_denied',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'unauthorized2@aaravdental.in',
+          fullName: 'Denied Agent Invite',
+          role: 'agent',
+          status: 'pending',
+          invitedByUid: UID_AGENT,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Cross-tenant access to members and invitations is denied
+      await assertFails(getDocs(collection(outsiderDb, 'businesses', BIZ_A, 'members')));
+      await assertFails(getDoc(doc(outsiderDb, 'businesses', BIZ_A, 'members', UID_OWNER)));
+      await assertFails(getDocs(collection(outsiderDb, 'businesses', BIZ_A, 'invitations')));
+    });
+
+    it('enforces invitation role restrictions, blocks duplicate invite overwrites, and limits admin invites to owner', async () => {
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const adminDb = testEnv.authenticatedContext(UID_ADMIN).firestore();
+
+      // Owner can invite an Administrator
+      await assertSucceeds(
+        setDoc(doc(ownerDb, 'businesses', BIZ_A, 'invitations', 'inv_new_admin'), {
+          id: 'inv_new_admin',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'coowner@aaravdental.in',
+          fullName: 'Dr. Meera',
+          role: 'admin',
+          status: 'pending',
+          invitedByUid: UID_OWNER,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Admin can invite a Manager or Agent, but CANNOT invite an Administrator
+      await assertSucceeds(
+        setDoc(doc(adminDb, 'businesses', BIZ_A, 'invitations', 'inv_new_mgr'), {
+          id: 'inv_new_mgr',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'ops@aaravdental.in',
+          fullName: 'Ananya Rao',
+          role: 'manager',
+          status: 'pending',
+          invitedByUid: UID_ADMIN,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(adminDb, 'businesses', BIZ_A, 'invitations', 'inv_admin_escalate'), {
+          id: 'inv_admin_escalate',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'escalate@aaravdental.in',
+          fullName: 'Escalated Admin',
+          role: 'admin',
+          status: 'pending',
+          invitedByUid: UID_ADMIN,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Duplicate / overwrite of an existing pending invitation doc is rejected
+      await assertFails(
+        setDoc(doc(adminDb, 'businesses', BIZ_A, 'invitations', 'inv_priya'), {
+          id: 'inv_priya',
+          businessId: BIZ_A,
+          businessName: 'Aarav Dental Studio',
+          email: 'priya@aaravdental.in',
+          fullName: 'Priya Deshpande',
+          role: 'manager',
+          status: 'pending',
+          invitedByUid: UID_ADMIN,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    });
+
+    it('blocks unverified or email-mismatched acceptance and role escalation, while allowing verified acceptance with atomic sync', async () => {
+      // Unverified Priya cannot read or accept inv_priya
+      const unverifiedPriyaDb = testEnv
+        .authenticatedContext(UID_INVITED_EMAIL, {
+          email: 'priya@aaravdental.in',
+          email_verified: false,
+        })
+        .firestore();
+      await assertFails(getDoc(doc(unverifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya')));
+
+      const unverifiedBatch = writeBatch(unverifiedPriyaDb);
+      unverifiedBatch.update(doc(unverifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya'), {
+        status: 'accepted',
+        acceptedByUid: UID_INVITED_EMAIL,
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      unverifiedBatch.set(doc(unverifiedPriyaDb, 'businesses', BIZ_A, 'members', UID_INVITED_EMAIL), {
+        uid: UID_INVITED_EMAIL,
+        businessId: BIZ_A,
+        email: 'priya@aaravdental.in',
+        fullName: 'Priya Deshpande',
+        role: 'manager',
+        status: 'active',
+        invitedByUid: UID_ADMIN,
+        inviteId: 'inv_priya',
+        invitedAt: Timestamp.now(),
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      unverifiedBatch.set(doc(unverifiedPriyaDb, 'users', UID_INVITED_EMAIL, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: 'Aarav Dental Studio',
+        uid: UID_INVITED_EMAIL,
+        role: 'manager',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(unverifiedBatch.commit());
+
+      // Verified wrong email cannot read or accept inv_priya
+      const wrongEmailDb = testEnv
+        .authenticatedContext('uid_wrong_email', {
+          email: 'wrong@aaravdental.in',
+          email_verified: true,
+        })
+        .firestore();
+      await assertFails(getDoc(doc(wrongEmailDb, 'businesses', BIZ_A, 'invitations', 'inv_priya')));
+
+      // Verified Priya cannot escalate role from 'manager' to 'admin' during acceptance
+      const verifiedPriyaDb = testEnv
+        .authenticatedContext(UID_INVITED_EMAIL, {
+          email: 'priya@aaravdental.in',
+          email_verified: true,
+        })
+        .firestore();
+      const inviteSnap = await assertSucceeds(
+        getDoc(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya'))
+      );
+      const inviteData = inviteSnap.data()!;
+
+      const escalateBatch = writeBatch(verifiedPriyaDb);
+      escalateBatch.update(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya'), {
+        status: 'accepted',
+        acceptedByUid: UID_INVITED_EMAIL,
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      escalateBatch.set(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'members', UID_INVITED_EMAIL), {
+        uid: UID_INVITED_EMAIL,
+        businessId: BIZ_A,
+        email: 'priya@aaravdental.in',
+        fullName: 'Priya Deshpande',
+        role: 'admin',
+        status: 'active',
+        invitedByUid: inviteData.invitedByUid,
+        inviteId: 'inv_priya',
+        invitedAt: inviteData.createdAt,
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      escalateBatch.set(doc(verifiedPriyaDb, 'users', UID_INVITED_EMAIL, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: inviteData.businessName,
+        uid: UID_INVITED_EMAIL,
+        role: 'admin',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertFails(escalateBatch.commit());
+
+      // Verified Priya accepting with exact invite role and atomic sync succeeds
+      const validBatch = writeBatch(verifiedPriyaDb);
+      validBatch.update(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'invitations', 'inv_priya'), {
+        status: 'accepted',
+        acceptedByUid: UID_INVITED_EMAIL,
+        acceptedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      validBatch.set(doc(verifiedPriyaDb, 'businesses', BIZ_A, 'members', UID_INVITED_EMAIL), {
+        uid: UID_INVITED_EMAIL,
+        businessId: BIZ_A,
+        email: 'priya@aaravdental.in',
+        fullName: 'Priya Deshpande',
+        role: 'manager',
+        status: 'active',
+        invitedByUid: inviteData.invitedByUid,
+        inviteId: 'inv_priya',
+        invitedAt: inviteData.createdAt,
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      validBatch.set(doc(verifiedPriyaDb, 'users', UID_INVITED_EMAIL, 'memberships', BIZ_A), {
+        businessId: BIZ_A,
+        businessName: inviteData.businessName,
+        uid: UID_INVITED_EMAIL,
+        role: 'manager',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(validBatch.commit());
+    });
+
+    it('protects business owner from removal/demotion and enforces atomic synchronization on role updates', async () => {
+      const ownerDb = testEnv.authenticatedContext(UID_OWNER).firestore();
+      const adminDb = testEnv.authenticatedContext(UID_ADMIN).firestore();
+
+      // Admin cannot demote, suspend, or remove the business owner
+      await assertFails(
+        updateDoc(doc(adminDb, 'businesses', BIZ_A, 'members', UID_OWNER), {
+          role: 'agent',
+          updatedAt: serverTimestamp(),
+        })
+      );
+      const removeOwnerBatch = writeBatch(adminDb);
+      removeOwnerBatch.delete(doc(adminDb, 'businesses', BIZ_A, 'members', UID_OWNER));
+      removeOwnerBatch.delete(doc(adminDb, 'users', UID_OWNER, 'memberships', BIZ_A));
+      await assertFails(removeOwnerBatch.commit());
+
+      // Admin cannot promote self or another member to admin
+      await assertFails(
+        updateDoc(doc(adminDb, 'businesses', BIZ_A, 'members', UID_AGENT), {
+          role: 'admin',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Non-atomic role update (missing user membership index sync) is rejected even for owner
+      await assertFails(
+        updateDoc(doc(ownerDb, 'businesses', BIZ_A, 'members', UID_AGENT), {
+          role: 'manager',
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Atomic role update by owner succeeds and keeps both documents synchronized
+      const syncRoleBatch = writeBatch(ownerDb);
+      syncRoleBatch.update(doc(ownerDb, 'businesses', BIZ_A, 'members', UID_AGENT), {
+        role: 'manager',
+        updatedAt: serverTimestamp(),
+      });
+      syncRoleBatch.update(doc(ownerDb, 'users', UID_AGENT, 'memberships', BIZ_A), {
+        role: 'manager',
+        updatedAt: serverTimestamp(),
+      });
+      await assertSucceeds(syncRoleBatch.commit());
     });
   });
 });

@@ -38,7 +38,7 @@ export const APP_MODULES: ModuleDefinition[] = [
     routePath: '/app/dashboard',
     description: 'Call volume, WhatsApp delivery rate, and template conversion metrics.',
     tenantScoped: true,
-    requiredRoles: ['owner', 'admin', 'agent', 'viewer'],
+    requiredRoles: ['owner', 'admin', 'manager', 'agent'],
     status: 'planned',
   },
   {
@@ -48,7 +48,7 @@ export const APP_MODULES: ModuleDefinition[] = [
     routePath: '/app/calls',
     description: 'Filterable inbound call logs paired with post-call WhatsApp dispatch receipts.',
     tenantScoped: true,
-    requiredRoles: ['owner', 'admin', 'agent', 'viewer'],
+    requiredRoles: ['owner', 'admin', 'manager', 'agent'],
     status: 'planned',
   },
   {

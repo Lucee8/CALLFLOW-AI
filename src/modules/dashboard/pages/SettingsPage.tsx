@@ -1,7 +1,9 @@
-import { useState, type FormEvent } from 'react';
-import { Check } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { AlertCircle, Check, Loader2 } from 'lucide-react';
 import { IntegrationsStatusPanel } from '../../../components/dashboard/IntegrationsStatusPanel';
 import { getFirebaseClientConfig } from '../../../config/firebase';
+import { useWorkspace } from '../../../context/WorkspaceContext';
+import { formatFirestoreUserMessage } from '../../../services/firestore/businessService';
 import {
   EmptyStateCard,
   ErrorStateCard,
@@ -18,7 +20,7 @@ interface SettingsPageProps {
   store: DashboardDemoStore;
   uiState: WorkspaceUiState;
   onRetryState: () => void;
-  onSaveProfile: (profile: BusinessProfile) => void;
+  onSaveProfile: (profile: BusinessProfile) => Promise<void> | void;
   onSavePreferences: (prefs: DashboardPreferences) => void;
 }
 
@@ -39,10 +41,17 @@ export function SettingsPage({
   onSaveProfile,
   onSavePreferences,
 }: SettingsPageProps) {
+  const { activeBusiness, activeRole } = useWorkspace();
   const [activeTab, setActiveTab] = useState<'profile' | 'preferences' | 'integrations'>('profile');
   const [profileDraft, setProfileDraft] = useState<BusinessProfile>(store.businessProfile);
   const [prefsDraft, setPrefsDraft] = useState<DashboardPreferences>(store.preferences);
+  const [savingProfile, setSavingProfile] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState('');
+  const [saveError, setSaveError] = useState('');
+
+  useEffect(() => {
+    setProfileDraft(store.businessProfile);
+  }, [store.businessProfile]);
 
   if (uiState === 'loading') return <LoadingSkeleton variant="cards" />;
   if (uiState === 'error') return <ErrorStateCard onRetry={onRetryState} />;
@@ -50,25 +59,44 @@ export function SettingsPage({
     return (
       <EmptyStateCard
         title="Business profile not initialized"
-        description="Complete business onboarding to configure your Indian GSTIN, IST clinic hours, and integration adapters."
+        description="Complete business onboarding to configure your Indian GSTIN, operating hours, and integration adapters."
       />
     );
   }
 
   const firebaseConfigured = getFirebaseClientConfig() !== null;
+  const canEditPersistedProfile =
+    !activeBusiness || activeRole === 'owner' || activeRole === 'admin';
 
-  function handleProfileSave(e: FormEvent) {
+  async function handleProfileSave(e: FormEvent) {
     e.preventDefault();
-    onSaveProfile({
-      ...profileDraft,
-      updatedAt: new Date().toISOString(),
-    });
-    setSaveFeedback('Business profile and IST operating hours updated in local demo state.');
-    setTimeout(() => setSaveFeedback(''), 3000);
+    if (!canEditPersistedProfile || savingProfile) return;
+
+    setSavingProfile(true);
+    setSaveError('');
+    setSaveFeedback('');
+
+    try {
+      await onSaveProfile({
+        ...profileDraft,
+        updatedAt: new Date().toISOString(),
+      });
+      setSaveFeedback(
+        activeBusiness
+          ? 'Business profile and operating hours saved to Cloud Firestore.'
+          : 'Business profile and operating hours updated in local demo state.'
+      );
+      setTimeout(() => setSaveFeedback(''), 4000);
+    } catch (err) {
+      setSaveError(formatFirestoreUserMessage(err));
+    } finally {
+      setSavingProfile(false);
+    }
   }
 
   function handlePrefsSave(e: FormEvent) {
     e.preventDefault();
+    setSaveError('');
     onSavePreferences(prefsDraft);
     setSaveFeedback('Workspace automation preferences updated in local demo state.');
     setTimeout(() => setSaveFeedback(''), 3000);
@@ -81,7 +109,7 @@ export function SettingsPage({
           Settings
         </h1>
         <p className="mt-1 text-sm text-[#94A3B8]">
-          Business profile, IST operating hours, preferences, and external integration readiness.
+          Persisted business profile &amp; schedule for {store.businessProfile.name}, plus demo automation preferences.
         </p>
       </div>
 
@@ -107,6 +135,16 @@ export function SettingsPage({
         ))}
       </div>
 
+      {saveError && (
+        <div
+          role="alert"
+          className="flex items-center gap-2 rounded-lg border border-rose-500/30 bg-[#1B1115] px-4 py-3 text-xs text-rose-200"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+          <span>{saveError}</span>
+        </div>
+      )}
+
       {saveFeedback && (
         <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#121C18] px-4 py-3 text-xs text-emerald-300">
           <Check className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
@@ -119,70 +157,141 @@ export function SettingsPage({
           onSubmit={handleProfileSave}
           className="space-y-6 rounded-xl border border-white/10 bg-[#10151D] p-6"
         >
+          {!canEditPersistedProfile && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+              Only workspace Owners and Admins can modify the persisted business profile.
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1]">Display Name</label>
               <input
                 type="text"
+                disabled={!canEditPersistedProfile || savingProfile}
                 value={profileDraft.name}
                 onChange={(e) => setProfileDraft((p) => ({ ...p, name: e.target.value }))}
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none"
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#CBD5E1]">Legal Entity Name</label>
+              <label className="block text-xs font-medium text-[#CBD5E1]">Business Category</label>
               <input
                 type="text"
-                value={profileDraft.legalName ?? ''}
-                onChange={(e) => setProfileDraft((p) => ({ ...p, legalName: e.target.value }))}
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.industry}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, industry: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#CBD5E1]">Indian GSTIN</label>
+              <label className="block text-xs font-medium text-[#CBD5E1]">Business Email</label>
               <input
-                type="text"
-                value={profileDraft.gstin ?? ''}
-                onChange={(e) =>
-                  setProfileDraft((p) => ({ ...p, gstin: e.target.value.toUpperCase() }))
-                }
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none"
+                type="email"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.businessEmail ?? ''}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, businessEmail: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
             </div>
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1]">Support Phone</label>
               <input
                 type="tel"
+                disabled={!canEditPersistedProfile || savingProfile}
                 value={profileDraft.supportPhoneE164}
                 onChange={(e) =>
                   setProfileDraft((p) => ({ ...p, supportPhoneE164: e.target.value }))
                 }
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none"
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1]">Website URL</label>
+              <input
+                type="url"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.websiteUrl ?? ''}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, websiteUrl: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1]">Indian GSTIN</label>
+              <input
+                type="text"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.gstin ?? ''}
+                onChange={(e) =>
+                  setProfileDraft((p) => ({ ...p, gstin: e.target.value.toUpperCase() }))
+                }
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-[#CBD5E1]">Street Address</label>
+              <input
+                type="text"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.address ?? ''}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, address: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
             </div>
             <div>
               <label className="block text-xs font-medium text-[#CBD5E1]">City</label>
               <input
                 type="text"
+                disabled={!canEditPersistedProfile || savingProfile}
                 value={profileDraft.city}
                 onChange={(e) => setProfileDraft((p) => ({ ...p, city: e.target.value }))}
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none"
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-[#CBD5E1]">State &amp; Timezone</label>
+              <label className="block text-xs font-medium text-[#CBD5E1]">State</label>
               <input
                 type="text"
-                readOnly
-                value={`${profileDraft.state} · ${profileDraft.timezone}`}
-                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/10 bg-[#090C10]/60 px-3 py-1.5 text-xs text-[#94A3B8]"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.state}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, state: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
               />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1]">PIN Code</label>
+              <input
+                type="text"
+                disabled={!canEditPersistedProfile || savingProfile}
+                value={profileDraft.pinCode ?? ''}
+                onChange={(e) => setProfileDraft((p) => ({ ...p, pinCode: e.target.value }))}
+                className="mt-1.5 w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[#CBD5E1]">Country &amp; Timezone</label>
+              <div className="mt-1.5 grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  disabled={!canEditPersistedProfile || savingProfile}
+                  value={profileDraft.country ?? 'India'}
+                  onChange={(e) => setProfileDraft((p) => ({ ...p, country: e.target.value }))}
+                  className="w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+                />
+                <input
+                  type="text"
+                  disabled={!canEditPersistedProfile || savingProfile}
+                  value={profileDraft.timezone}
+                  onChange={(e) => setProfileDraft((p) => ({ ...p, timezone: e.target.value }))}
+                  className="w-full min-h-[38px] rounded-lg border border-white/15 bg-[#090C10] px-3 py-1.5 font-mono text-xs text-[#F3F6FA] focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+                />
+              </div>
             </div>
           </div>
 
           <div className="border-t border-white/10 pt-5">
             <h2 className="font-display text-sm font-semibold text-[#F3F6FA]">
-              Operating Hours (Asia/Kolkata IST)
+              Operating Hours ({profileDraft.timezone})
             </h2>
             <div className="mt-3 divide-y divide-white/10 rounded-lg border border-white/10 bg-[#090C10]">
               {profileDraft.businessHours.map((day, idx) => (
@@ -190,9 +299,10 @@ export function SettingsPage({
                   key={day.dayOfWeek}
                   className="flex flex-wrap items-center justify-between gap-4 px-4 py-2.5 text-xs"
                 >
-                  <label className="flex items-center gap-2.5 text-[#E2E8F0] min-w-[120px] cursor-pointer">
+                  <label className="flex min-w-[120px] items-center gap-2.5 text-[#E2E8F0] cursor-pointer">
                     <input
                       type="checkbox"
+                      disabled={!canEditPersistedProfile || savingProfile}
                       checked={day.isOpen}
                       onChange={(e) => {
                         const updated = [...profileDraft.businessHours];
@@ -208,6 +318,7 @@ export function SettingsPage({
                     <div className="flex items-center gap-2 font-mono">
                       <input
                         type="time"
+                        disabled={!canEditPersistedProfile || savingProfile}
                         value={day.openTime}
                         onChange={(e) => {
                           const updated = [...profileDraft.businessHours];
@@ -219,6 +330,7 @@ export function SettingsPage({
                       <span className="text-[#64748B]">to</span>
                       <input
                         type="time"
+                        disabled={!canEditPersistedProfile || savingProfile}
                         value={day.closeTime}
                         onChange={(e) => {
                           const updated = [...profileDraft.businessHours];
@@ -236,14 +348,18 @@ export function SettingsPage({
             </div>
           </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-[#041B15] hover:bg-emerald-400 cursor-pointer"
-            >
-              Save Business Profile
-            </button>
-          </div>
+          {canEditPersistedProfile && (
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-[#041B15] hover:bg-emerald-400 disabled:opacity-60 cursor-pointer"
+              >
+                {savingProfile && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                <span>{savingProfile ? 'Saving...' : 'Save Business Profile'}</span>
+              </button>
+            </div>
+          )}
         </form>
       )}
 

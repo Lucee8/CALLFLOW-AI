@@ -1,11 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { DashboardLayout } from '../../components/dashboard/DashboardLayout';
+import { useWorkspace } from '../../context/WorkspaceContext';
 import { INITIAL_DEMO_STORE, PLAN_CATALOG } from '../../data/dashboardDemoData';
+import { updateBusinessProfile } from '../../services/firestore/businessService';
 import type {
   DashboardDemoStore,
   DashboardPageId,
   WorkspaceUiState,
 } from '../../types/dashboard';
+import type { BusinessDocument, FirestoreDateValue } from '../../types/firestore';
+import type { BusinessProfile } from '../../types/tenant';
 import { AnalyticsPage } from './pages/AnalyticsPage';
 import { AutomationsPage } from './pages/AutomationsPage';
 import { BillingPage } from './pages/BillingPage';
@@ -20,25 +24,125 @@ import { TemplatesPage } from './pages/TemplatesPage';
 interface DashboardAppProps {
   activePage: DashboardPageId;
   onNavigate: (page: DashboardPageId) => void;
+  onCreateNewBusiness: () => void;
   onExitDashboard: () => void;
+}
+
+function toIsoDateString(value: FirestoreDateValue | undefined): string {
+  if (!value) return new Date().toISOString();
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && 'toDate' in value && typeof value.toDate === 'function') {
+    return value.toDate().toISOString();
+  }
+  return new Date().toISOString();
+}
+
+function mapBusinessDocumentToProfile(doc: BusinessDocument): BusinessProfile {
+  return {
+    id: doc.id,
+    name: doc.name,
+    legalName: doc.legalName,
+    gstin: doc.gstin,
+    industry: doc.industry,
+    businessEmail: doc.businessEmail,
+    address: doc.address,
+    city: doc.city,
+    state: doc.state,
+    pinCode: doc.pinCode,
+    country: doc.country,
+    timezone: doc.timezone,
+    websiteUrl: doc.websiteUrl,
+    supportPhoneE164: doc.supportPhoneE164,
+    businessHours: doc.businessHours,
+    createdAt: toIsoDateString(doc.createdAt),
+    updatedAt: toIsoDateString(doc.updatedAt),
+  };
 }
 
 export function DashboardApp({
   activePage,
   onNavigate,
+  onCreateNewBusiness,
   onExitDashboard,
 }: DashboardAppProps) {
-  const [store, setStore] = useState<DashboardDemoStore>(INITIAL_DEMO_STORE);
+  const { activeBusiness, activeRole, updateActiveBusinessState } = useWorkspace();
+
+  const [store, setStore] = useState<DashboardDemoStore>(() => ({
+    ...INITIAL_DEMO_STORE,
+    businessProfile: activeBusiness
+      ? mapBusinessDocumentToProfile(activeBusiness)
+      : INITIAL_DEMO_STORE.businessProfile,
+  }));
   const [uiState, setUiState] = useState<WorkspaceUiState>('populated');
+
+  // Synchronize real persisted Firestore business profile when user switches workspaces
+  useEffect(() => {
+    if (!activeBusiness) return;
+    setStore((prev) => ({
+      ...prev,
+      businessProfile: mapBusinessDocumentToProfile(activeBusiness),
+    }));
+  }, [activeBusiness]);
 
   function handleRetryState() {
     setUiState('populated');
+  }
+
+  async function handleSaveBusinessProfile(profile: BusinessProfile): Promise<void> {
+    if (activeBusiness && (activeRole === 'owner' || activeRole === 'admin')) {
+      const cleanedUpdates: Partial<
+        Pick<
+          BusinessDocument,
+          | 'name'
+          | 'legalName'
+          | 'gstin'
+          | 'industry'
+          | 'businessEmail'
+          | 'address'
+          | 'city'
+          | 'state'
+          | 'pinCode'
+          | 'country'
+          | 'timezone'
+          | 'websiteUrl'
+          | 'supportPhoneE164'
+          | 'businessHours'
+        >
+      > = {
+        name: profile.name.trim(),
+        industry: profile.industry.trim(),
+        city: profile.city.trim(),
+        state: profile.state.trim(),
+        timezone: profile.timezone.trim(),
+        supportPhoneE164: profile.supportPhoneE164.trim(),
+        businessHours: profile.businessHours,
+        ...(profile.legalName?.trim() ? { legalName: profile.legalName.trim() } : {}),
+        ...(profile.gstin?.trim() ? { gstin: profile.gstin.trim().toUpperCase() } : {}),
+        ...(profile.businessEmail?.trim()
+          ? { businessEmail: profile.businessEmail.trim().toLowerCase() }
+          : {}),
+        ...(profile.address?.trim() ? { address: profile.address.trim() } : {}),
+        ...(profile.pinCode?.trim() ? { pinCode: profile.pinCode.trim() } : {}),
+        ...(profile.country?.trim() ? { country: profile.country.trim() } : {}),
+        ...(profile.websiteUrl?.trim() ? { websiteUrl: profile.websiteUrl.trim() } : {}),
+      };
+
+      await updateBusinessProfile(activeBusiness.id, cleanedUpdates);
+      updateActiveBusinessState({
+        ...activeBusiness,
+        ...cleanedUpdates,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    setStore((prev) => ({ ...prev, businessProfile: profile }));
   }
 
   return (
     <DashboardLayout
       activePage={activePage}
       onNavigate={onNavigate}
+      onCreateNewBusiness={onCreateNewBusiness}
       onExitDashboard={onExitDashboard}
       businessName={store.businessProfile.name}
       businessId={store.businessProfile.id}
@@ -170,55 +274,14 @@ export function DashboardApp({
         />
       )}
 
-      {activePage === 'team' && (
-        <TeamPage
-          store={store}
-          uiState={uiState}
-          onRetryState={handleRetryState}
-          onInviteMember={(member) =>
-            setStore((prev) => ({
-              ...prev,
-              teamMembers: [...prev.teamMembers, member],
-            }))
-          }
-          onUpdateRole={(uid, role) =>
-            setStore((prev) => ({
-              ...prev,
-              teamMembers: prev.teamMembers.map((m) =>
-                m.uid === uid ? { ...m, role } : m
-              ),
-            }))
-          }
-          onToggleSuspend={(uid) =>
-            setStore((prev) => ({
-              ...prev,
-              teamMembers: prev.teamMembers.map((m) =>
-                m.uid === uid
-                  ? {
-                      ...m,
-                      status: m.status === 'suspended' ? 'active' : 'suspended',
-                    }
-                  : m
-              ),
-            }))
-          }
-          onRemoveMember={(uid) =>
-            setStore((prev) => ({
-              ...prev,
-              teamMembers: prev.teamMembers.filter((m) => m.uid !== uid),
-            }))
-          }
-        />
-      )}
+      {activePage === 'team' && <TeamPage />}
 
       {activePage === 'settings' && (
         <SettingsPage
           store={store}
           uiState={uiState}
           onRetryState={handleRetryState}
-          onSaveProfile={(profile) =>
-            setStore((prev) => ({ ...prev, businessProfile: profile }))
-          }
+          onSaveProfile={handleSaveBusinessProfile}
           onSavePreferences={(preferences) =>
             setStore((prev) => ({ ...prev, preferences }))
           }

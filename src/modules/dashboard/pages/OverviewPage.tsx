@@ -68,6 +68,8 @@ export function OverviewPage({
 
   const activeRulesCount = store.automations.filter((r) => r.isEnabled).length;
   const recentCalls = store.calls.slice(0, 5);
+  const profile = store.businessProfile;
+  const openDaysCount = profile.businessHours.filter((d) => d.isOpen).length;
 
   function getPhoneLabel(phoneConfigId: string): string {
     return (
@@ -90,7 +92,7 @@ export function OverviewPage({
             Workspace Overview
           </h1>
           <p className="mt-1 text-sm text-[#94A3B8]">
-            Demo metrics for {store.businessProfile.name} · Timezone {store.businessProfile.timezone}
+            {profile.name} · {profile.city}, {profile.state} · Timezone {profile.timezone}
           </p>
         </div>
 
@@ -126,7 +128,59 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* KPI Row */}
+      {/* Persisted Firestore Business Workspace Strip */}
+      <div className="rounded-xl border border-white/10 bg-[#10151D] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+          <div>
+            <p className="text-xs font-semibold text-emerald-400">
+              Active Business Workspace (Persisted in Firestore)
+            </p>
+            <p className="mt-0.5 text-xs text-[#94A3B8]">
+              Call logs, analytics charts, templates, and automation metrics below remain sample demo data until telephony &amp; WhatsApp webhooks are connected.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('settings')}
+            className="text-xs font-medium text-emerald-400 hover:underline whitespace-nowrap cursor-pointer"
+          >
+            Edit Business Profile
+          </button>
+        </div>
+        <dl className="mt-3.5 grid grid-cols-1 gap-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <dt className="text-[#64748B]">Business Name &amp; Category</dt>
+            <dd className="mt-1 font-medium text-[#F3F6FA]">{profile.name}</dd>
+            <dd className="mt-0.5 text-[#94A3B8]">{profile.industry}</dd>
+          </div>
+          <div>
+            <dt className="text-[#64748B]">Location</dt>
+            <dd className="mt-1 text-[#F3F6FA]">
+              {profile.city}, {profile.state}
+              {profile.country ? ` · ${profile.country}` : ''}
+            </dd>
+            <dd className="mt-0.5 truncate text-[#94A3B8]">
+              {profile.address || (profile.pinCode ? `PIN ${profile.pinCode}` : 'No street address set')}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[#64748B]">Contact</dt>
+            <dd className="mt-1 font-mono text-[#F3F6FA]">{profile.supportPhoneE164}</dd>
+            <dd className="mt-0.5 truncate text-[#94A3B8]">
+              {profile.businessEmail || profile.websiteUrl || 'Email not specified'}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-[#64748B]">Schedule &amp; Tenant ID</dt>
+            <dd className="mt-1 font-mono text-[#F3F6FA]">
+              {openDaysCount} working days · {profile.timezone}
+            </dd>
+            <dd className="mt-0.5 truncate font-mono text-[11px] text-[#64748B]">{profile.id}</dd>
+          </div>
+        </dl>
+      </div>
+
+      {/* KPI Row (Demo Operational Data) */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-xl border border-white/10 bg-[#10151D] p-5">
           <p className="text-xs font-medium text-[#94A3B8]">Incoming Calls ({rangeDays}d)</p>

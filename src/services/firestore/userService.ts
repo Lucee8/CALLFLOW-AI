@@ -76,3 +76,19 @@ export async function listAuthorizedBusinessesForUser(
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+export async function listPendingUserMemberships(
+  uid: string
+): Promise<UserBusinessMembershipDocument[]> {
+  const path = `users/${uid}/memberships`;
+  try {
+    const q = query(
+      userMembershipsColRef(uid),
+      where('status', '==', 'invited')
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data());
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}

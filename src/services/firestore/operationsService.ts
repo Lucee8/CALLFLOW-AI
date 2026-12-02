@@ -192,6 +192,11 @@ export async function listAutomationRules(
   }
 }
 
+/**
+ * Creates or updates an automation rule. Enabled rules require active, webhook-configured
+ * phone configurations in Firestore; backend Cloud Function execution independently re-verifies
+ * phone status and template approval at dispatch time.
+ */
 export async function saveAutomationRule(
   businessId: string,
   rule: Omit<AutomationRuleDocument, 'businessId' | 'createdAt' | 'updatedAt'>,
@@ -321,7 +326,6 @@ export type SaveContactInput = Pick<
   | 'segment'
   | 'whatsappOptIn'
   | 'optInRecordId'
-  | 'optInSource'
   | 'notes'
 >;
 
@@ -351,8 +355,6 @@ export async function saveContact(
         ...(hasEvidence && contact.optInRecordId
           ? {
               optInRecordId: assertValidFirestoreId(contact.optInRecordId, 'optInRecordId'),
-              ...(contact.optInSource ? { optInSource: contact.optInSource } : {}),
-              optInVerifiedAt: now,
             }
           : {}),
         totalCalls: 0,
@@ -370,8 +372,6 @@ export async function saveContact(
         ...(contact.whatsappOptIn && contact.optInRecordId
           ? {
               optInRecordId: assertValidFirestoreId(contact.optInRecordId, 'optInRecordId'),
-              ...(contact.optInSource ? { optInSource: contact.optInSource } : {}),
-              optInVerifiedAt: now,
             }
           : {}),
         notes: contact.notes,

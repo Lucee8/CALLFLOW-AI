@@ -1,4 +1,4 @@
-export type UserRole = 'owner' | 'admin' | 'manager' | 'agent' | 'viewer' | 'super_admin';
+export type UserRole = 'owner' | 'admin' | 'manager' | 'agent' | 'super_admin';
 
 export type SubscriptionTier = 'starter' | 'growth' | 'scale' | 'enterprise';
 
@@ -23,9 +23,13 @@ export interface BusinessProfile {
   legalName?: string;
   gstin?: string;
   industry: string;
+  businessEmail?: string;
+  address?: string;
   city: string;
   state: string;
-  timezone: 'Asia/Kolkata';
+  pinCode?: string;
+  country?: string;
+  timezone: string;
   websiteUrl?: string;
   supportPhoneE164: string;
   businessHours: BusinessHoursWindow[];

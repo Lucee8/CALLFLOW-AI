@@ -20,6 +20,6 @@ export interface ModuleDefinition {
   routePath: string;
   description: string;
   tenantScoped: boolean;
-  requiredRoles: Array<'public' | 'owner' | 'admin' | 'agent' | 'viewer' | 'super_admin'>;
+  requiredRoles: Array<'public' | 'owner' | 'admin' | 'manager' | 'agent' | 'super_admin'>;
   status: ModuleStageStatus;
 }

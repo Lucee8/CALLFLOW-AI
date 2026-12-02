@@ -31,7 +31,7 @@
     },
     "Business": {
       "title": "Business",
-      "description": "Isolated tenant business account with Indian GSTIN and validated IST operating hours.",
+      "description": "Isolated tenant business account with Indian GSTIN, location details, and validated operating hours.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -41,9 +41,13 @@
         "legalName": { "type": "string", "maxLength": 160 },
         "gstin": { "type": "string", "maxLength": 15 },
         "industry": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "businessEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "address": { "type": "string", "maxLength": 240 },
         "city": { "type": "string", "minLength": 2, "maxLength": 80 },
         "state": { "type": "string", "minLength": 2, "maxLength": 80 },
-        "timezone": { "type": "string", "enum": ["Asia/Kolkata"] },
+        "pinCode": { "type": "string", "maxLength": 12 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "timezone": { "type": "string", "minLength": 2, "maxLength": 64 },
         "supportPhoneE164": { "type": "string", "minLength": 8, "maxLength": 20 },
         "websiteUrl": { "type": "string", "maxLength": 200 },
         "businessHours": { "type": "array" },

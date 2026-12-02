@@ -19,6 +19,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -60,27 +64,52 @@ service cloud.firestore {
     }
 
     function isActiveBusiness(businessId) {
-      return exists(businessPath(businessId))
-        && get(businessPath(businessId)).data.accountStatus == 'active';
+      let bDoc = get(businessPath(businessId));
+      return bDoc != null && bDoc.data.accountStatus == 'active';
+    }
+
+    function isActiveMemberDoc(businessId, uid) {
+      let mDoc = get(memberPath(businessId, uid));
+      return mDoc != null && mDoc.data.status == 'active';
     }
 
     function isActiveMember(businessId) {
       return isSignedIn()
         && isActiveBusiness(businessId)
-        && exists(memberPath(businessId, request.auth.uid))
-        && get(memberPath(businessId, request.auth.uid)).data.status == 'active';
+        && isActiveMemberDoc(businessId, request.auth.uid);
     }
 
     function memberRole(businessId) {
       return get(memberPath(businessId, request.auth.uid)).data.role;
     }
 
+    function isActiveMemberDocInRoles(memberData, roles) {
+      return memberData.status == 'active' && memberData.role in roles;
+    }
+
+    function isActiveMemberDocWithRoles(businessId, uid, roles) {
+      let mDoc = get(memberPath(businessId, uid));
+      return mDoc != null && isActiveMemberDocInRoles(mDoc.data, roles);
+    }
+
+    function isActiveMemberWithRoles(businessId, roles) {
+      return isSignedIn()
+        && isActiveBusiness(businessId)
+        && isActiveMemberDocWithRoles(businessId, request.auth.uid, roles);
+    }
+
+    function isSelfBusinessAdminOrOwner(businessId, bizData) {
+      return isSignedIn()
+        && bizData.accountStatus == 'active'
+        && isActiveMemberDocWithRoles(businessId, request.auth.uid, ['owner', 'admin']);
+    }
+
     function isAdminOrOwner(businessId) {
-      return isActiveMember(businessId) && memberRole(businessId) in ['owner', 'admin'];
+      return isActiveMemberWithRoles(businessId, ['owner', 'admin']);
     }
 
     function isManagerOrAbove(businessId) {
-      return isActiveMember(businessId) && memberRole(businessId) in ['owner', 'admin', 'manager'];
+      return isActiveMemberWithRoles(businessId, ['owner', 'admin', 'manager']);
     }
 
     function hasVerifiedMatchingEmail(targetEmail) {
@@ -91,72 +120,125 @@ service cloud.firestore {
     }
 
     // --- Field & Array Validation Helpers ---
+    function areValidTimesHHMM(openTime, closeTime) {
+      return openTime is string
+        && closeTime is string
+        && (openTime + '|' + closeTime).matches('^([01][0-9]|2[0-3]):[0-5][0-9]\\|([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+
     function isValidBusinessHourEntry(entry) {
       return entry is map
-        && entry.keys().hasAll(['dayOfWeek', 'isOpen', 'openTime', 'closeTime'])
-        && entry.keys().hasOnly(['dayOfWeek', 'isOpen', 'openTime', 'closeTime'])
-        && entry.dayOfWeek is int && entry.dayOfWeek >= 0 && entry.dayOfWeek <= 6
+        && entry.size() == 4
+        && entry.dayOfWeek is int
         && entry.isOpen is bool
-        && entry.openTime is string && entry.openTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$')
-        && entry.closeTime is string && entry.closeTime.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+        && areValidTimesHHMM(entry.openTime, entry.closeTime);
+    }
+
+    function dayAt(hours, n, idx) {
+      return (idx < n ? hours[idx] : hours[0]).dayOfWeek;
+    }
+
+    function hasUniqueBusinessDays(hours, n) {
+      let s = [
+        hours[0].dayOfWeek,
+        dayAt(hours, n, 1),
+        dayAt(hours, n, 2),
+        dayAt(hours, n, 3),
+        dayAt(hours, n, 4),
+        dayAt(hours, n, 5),
+        dayAt(hours, n, 6)
+      ].toSet();
+      return s.size() == n && s.hasOnly([0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    function isValidBusinessHoursArray(hours) {
+      let n = hours.size();
+      return n >= 1
+        && n <= 7
+        && isValidBusinessHourEntry(hours[0])
+        && (n < 2 || isValidBusinessHourEntry(hours[1]))
+        && (n < 3 || isValidBusinessHourEntry(hours[2]))
+        && (n < 4 || isValidBusinessHourEntry(hours[3]))
+        && (n < 5 || isValidBusinessHourEntry(hours[4]))
+        && (n < 6 || isValidBusinessHourEntry(hours[5]))
+        && (n < 7 || isValidBusinessHourEntry(hours[6]))
+        && hasUniqueBusinessDays(hours, n);
     }
 
     function isValidBusinessHoursList(hours) {
-      return hours is list
-        && hours.size() >= 1
-        && hours.size() <= 7
-        && (hours.size() < 1 || isValidBusinessHourEntry(hours[0]))
-        && (hours.size() < 2 || isValidBusinessHourEntry(hours[1]))
-        && (hours.size() < 3 || isValidBusinessHourEntry(hours[2]))
-        && (hours.size() < 4 || isValidBusinessHourEntry(hours[3]))
-        && (hours.size() < 5 || isValidBusinessHourEntry(hours[4]))
-        && (hours.size() < 6 || isValidBusinessHourEntry(hours[5]))
-        && (hours.size() < 7 || isValidBusinessHourEntry(hours[6]));
+      return hours is list && isValidBusinessHoursArray(hours);
     }
 
-    function isValidTemplateVariable(v) {
+    function isValidTemplateVariable(v, sources) {
       return v is map
-        && v.keys().hasAll(['key', 'label', 'sampleValue', 'source'])
-        && v.keys().hasOnly(['key', 'label', 'sampleValue', 'source'])
-        && v.key is string && v.key.size() >= 1 && v.key.size() <= 32
-        && v.label is string && v.label.size() >= 1 && v.label.size() <= 80
-        && v.sampleValue is string && v.sampleValue.size() <= 200
-        && v.source in ['caller_name', 'caller_number', 'business_name', 'agent_name', 'custom'];
+        && v.size() == 4
+        && v.key is string && v.key.matches('(?s)^.{1,32}$')
+        && v.label is string && v.label.matches('(?s)^.{1,80}$')
+        && v.sampleValue is string && v.sampleValue.matches('(?s)^.{0,200}$')
+        && v.source in sources;
+    }
+
+    function isValidTemplateVariablesArray(vars) {
+      let n = vars.size();
+      let s = ['caller_name', 'caller_number', 'business_name', 'agent_name', 'custom'];
+      return n <= 10
+        && (n < 1 || isValidTemplateVariable(vars[0], s))
+        && (n < 2 || isValidTemplateVariable(vars[1], s))
+        && (n < 3 || isValidTemplateVariable(vars[2], s))
+        && (n < 4 || isValidTemplateVariable(vars[3], s))
+        && (n < 5 || isValidTemplateVariable(vars[4], s))
+        && (n < 6 || isValidTemplateVariable(vars[5], s))
+        && (n < 7 || isValidTemplateVariable(vars[6], s))
+        && (n < 8 || isValidTemplateVariable(vars[7], s))
+        && (n < 9 || isValidTemplateVariable(vars[8], s))
+        && (n < 10 || isValidTemplateVariable(vars[9], s));
     }
 
     function isValidTemplateVariablesList(vars) {
-      return vars is list
-        && vars.size() <= 10
-        && (vars.size() < 1 || isValidTemplateVariable(vars[0]))
-        && (vars.size() < 2 || isValidTemplateVariable(vars[1]))
-        && (vars.size() < 3 || isValidTemplateVariable(vars[2]))
-        && (vars.size() < 4 || isValidTemplateVariable(vars[3]))
-        && (vars.size() < 5 || isValidTemplateVariable(vars[4]))
-        && (vars.size() < 6 || isValidTemplateVariable(vars[5]))
-        && (vars.size() < 7 || isValidTemplateVariable(vars[6]))
-        && (vars.size() < 8 || isValidTemplateVariable(vars[7]))
-        && (vars.size() < 9 || isValidTemplateVariable(vars[8]))
-        && (vars.size() < 10 || isValidTemplateVariable(vars[9]));
+      return vars is list && isValidTemplateVariablesArray(vars);
     }
 
-    function isValidPhoneConfigRef(businessId, phoneId) {
-      return isValidId(phoneId) && exists(phonePath(businessId, phoneId));
+    function isReadyPhoneDocAt(businessId, phoneId) {
+      let pDoc = get(phonePath(businessId, phoneId));
+      return pDoc != null
+        && pDoc.data.isActive == true
+        && pDoc.data.connectionState == 'webhook_configured';
     }
 
-    function areValidPhoneConfigIds(businessId, ids) {
+    function isPhoneConfigRef(businessId, phoneId, requireReady) {
+      return isValidId(phoneId) && (
+        requireReady
+          ? isReadyPhoneDocAt(businessId, phoneId)
+          : exists(phonePath(businessId, phoneId))
+      );
+    }
+
+    function arePhoneConfigIdsValid(businessId, ids, requireReady) {
       return ids is list
         && ids.size() <= 5
-        && (ids.size() < 1 || isValidPhoneConfigRef(businessId, ids[0]))
-        && (ids.size() < 2 || isValidPhoneConfigRef(businessId, ids[1]))
-        && (ids.size() < 3 || isValidPhoneConfigRef(businessId, ids[2]))
-        && (ids.size() < 4 || isValidPhoneConfigRef(businessId, ids[3]))
-        && (ids.size() < 5 || isValidPhoneConfigRef(businessId, ids[4]));
+        && (!requireReady || ids.size() >= 1)
+        && (ids.size() < 1 || isPhoneConfigRef(businessId, ids[0], requireReady))
+        && (ids.size() < 2 || isPhoneConfigRef(businessId, ids[1], requireReady))
+        && (ids.size() < 3 || isPhoneConfigRef(businessId, ids[2], requireReady))
+        && (ids.size() < 4 || isPhoneConfigRef(businessId, ids[3], requireReady))
+        && (ids.size() < 5 || isPhoneConfigRef(businessId, ids[4], requireReady));
+    }
+
+    function isApprovedTemplateDoc(businessId, templateId) {
+      let tDoc = get(templatePath(businessId, templateId));
+      return tDoc != null && tDoc.data.approvalStatus == 'approved';
     }
 
     function isApprovedTemplate(businessId, templateId) {
-      return isValidId(templateId)
-        && exists(templatePath(businessId, templateId))
-        && get(templatePath(businessId, templateId)).data.approvalStatus == 'approved';
+      return isValidId(templateId) && isApprovedTemplateDoc(businessId, templateId);
+    }
+
+    function isVerifiedOptInRecord(businessId, optInRecordId, phoneE164) {
+      let oDoc = get(optInPath(businessId, optInRecordId));
+      return oDoc != null
+        && oDoc.data.businessId == businessId
+        && oDoc.data.phoneE164 == phoneE164
+        && oDoc.data.status == 'verified';
     }
 
     function hasVerifiableOptIn(businessId, data) {
@@ -165,10 +247,7 @@ service cloud.firestore {
           data.whatsappOptIn == true
           && 'optInRecordId' in data
           && isValidId(data.optInRecordId)
-          && exists(optInPath(businessId, data.optInRecordId))
-          && get(optInPath(businessId, data.optInRecordId)).data.businessId == businessId
-          && get(optInPath(businessId, data.optInRecordId)).data.phoneE164 == data.phoneE164
-          && get(optInPath(businessId, data.optInRecordId)).data.status == 'verified'
+          && isVerifiedOptInRecord(businessId, data.optInRecordId, data.phoneE164)
         );
     }
 
@@ -196,31 +275,81 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidBusiness(data, businessId) {
-      return data.keys().hasAll([
-          'id', 'ownerUid', 'accountStatus', 'name', 'industry', 'city',
-          'state', 'timezone', 'supportPhoneE164', 'businessHours', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
+    function isOptStr(data, key, maxLen) {
+      let val = data.get(key, '');
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isBoundedStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidBusinessCreate(data, businessId) {
+      return data.keys().hasOnly([
           'id', 'ownerUid', 'accountStatus', 'name', 'legalName', 'gstin', 'industry',
-          'city', 'state', 'timezone', 'websiteUrl', 'supportPhoneE164', 'businessHours',
+          'businessEmail', 'address', 'city', 'state', 'pinCode', 'country',
+          'timezone', 'websiteUrl', 'supportPhoneE164', 'businessHours',
           'createdAt', 'updatedAt'
         ])
         && data.id == businessId
-        && isValidId(data.ownerUid)
-        && data.accountStatus in ['active', 'suspended']
-        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
-        && (!('legalName' in data) || (data.legalName is string && data.legalName.size() <= 160))
-        && (!('gstin' in data) || (data.gstin is string && data.gstin.size() <= 15))
-        && data.industry is string && data.industry.size() >= 2 && data.industry.size() <= 80
-        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
-        && data.state is string && data.state.size() >= 2 && data.state.size() <= 80
-        && data.timezone == 'Asia/Kolkata'
-        && (!('websiteUrl' in data) || (data.websiteUrl is string && data.websiteUrl.size() <= 200))
-        && data.supportPhoneE164 is string && data.supportPhoneE164.size() >= 8 && data.supportPhoneE164.size() <= 20
-        && isValidBusinessHoursList(data.businessHours)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && isBoundedStr(data.name, 2, 120)
+        && isOptStr(data, 'legalName', 160)
+        && isOptStr(data, 'gstin', 15)
+        && isBoundedStr(data.industry, 2, 80)
+        && isOptStr(data, 'businessEmail', 254)
+        && isOptStr(data, 'address', 240)
+        && isBoundedStr(data.city, 2, 80)
+        && isBoundedStr(data.state, 2, 80)
+        && isOptStr(data, 'pinCode', 12)
+        && (!('country' in data) || isBoundedStr(data.country, 2, 80))
+        && isBoundedStr(data.timezone, 2, 64)
+        && isOptStr(data, 'websiteUrl', 200)
+        && isBoundedStr(data.supportPhoneE164, 8, 20)
+        && isValidBusinessHoursList(data.businessHours);
+    }
+
+    function isValidBusinessUpdate(next, prev) {
+      let changed = next.diff(prev).affectedKeys();
+      return changed.hasOnly([
+          'name', 'legalName', 'gstin', 'industry', 'businessEmail',
+          'address', 'city', 'state', 'pinCode', 'country', 'timezone',
+          'websiteUrl', 'supportPhoneE164', 'businessHours', 'updatedAt'
+        ])
+        && isBoundedStr(next.name, 2, 120)
+        && isOptStr(next, 'legalName', 160)
+        && isOptStr(next, 'gstin', 15)
+        && isBoundedStr(next.industry, 2, 80)
+        && isOptStr(next, 'businessEmail', 254)
+        && isOptStr(next, 'address', 240)
+        && isBoundedStr(next.city, 2, 80)
+        && isBoundedStr(next.state, 2, 80)
+        && isOptStr(next, 'pinCode', 12)
+        && (!('country' in next) || isBoundedStr(next.country, 2, 80))
+        && isBoundedStr(next.timezone, 2, 64)
+        && isOptStr(next, 'websiteUrl', 200)
+        && isBoundedStr(next.supportPhoneE164, 8, 20)
+        && (!('businessHours' in changed) || isValidBusinessHoursList(next.businessHours));
+    }
+
+    function canCreateBusiness(businessId) {
+      let data = request.resource.data;
+      return isEmailVerified()
+        && isValidId(businessId)
+        && data.ownerUid == request.auth.uid
+        && data.accountStatus == 'active'
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && isValidBusinessCreate(data, businessId)
+        && hasSyncedOwnerBootstrap(businessId, request.auth.uid);
+    }
+
+    function canUpdateBusiness(businessId) {
+      let next = request.resource.data;
+      let prev = resource.data;
+      return isValidId(businessId)
+        && isSelfBusinessAdminOrOwner(businessId, prev)
+        && next.updatedAt == request.time
+        && isValidBusinessUpdate(next, prev);
     }
 
     function isValidBusinessMember(data, businessId, memberUid) {
@@ -244,6 +373,19 @@ service cloud.firestore {
         && data.invitedAt is timestamp
         && (!('joinedAt' in data) || data.joinedAt is timestamp)
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAtomicInviteMemberCreate(data, inviteBefore, inviteAfter) {
+      return inviteBefore.status == 'pending'
+        && hasVerifiedMatchingEmail(inviteBefore.email)
+        && data.email.lower() == inviteBefore.email.lower()
+        && data.role == inviteBefore.role
+        && data.status == 'active'
+        && data.invitedByUid == inviteBefore.invitedByUid
+        && data.invitedAt == inviteBefore.createdAt
+        && data.joinedAt == request.time
+        && inviteAfter.status == 'accepted'
+        && inviteAfter.acceptedByUid == request.auth.uid;
     }
 
     function isValidInvitation(data, businessId, inviteId) {
@@ -298,11 +440,23 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidTemplate(data, businessId, templateId) {
-      return data.keys().hasAll([
-          'id', 'businessId', 'name', 'language', 'category',
-          'approvalStatus', 'bodyText', 'variables', 'createdByUid', 'createdAt', 'updatedAt'
-        ])
+    function isValidTemplateFields(data) {
+      return isBoundedStr(data.name, 3, 128)
+        && data.language in ['en', 'en_IN', 'hi']
+        && data.category in ['UTILITY', 'MARKETING', 'AUTHENTICATION']
+        && isOptStr(data, 'headerText', 120)
+        && isBoundedStr(data.bodyText, 5, 1024)
+        && isOptStr(data, 'footerText', 120)
+        && isOptStr(data, 'ctaButtonLabel', 60)
+        && isOptStr(data, 'ctaButtonUrl', 300)
+        && isValidTemplateVariablesList(data.variables);
+    }
+
+    function canCreateTemplate(businessId, templateId) {
+      let data = request.resource.data;
+      return isValidId(businessId)
+        && isValidId(templateId)
+        && isManagerOrAbove(businessId)
         && data.keys().hasOnly([
           'id', 'businessId', 'name', 'language', 'category', 'approvalStatus',
           'headerText', 'bodyText', 'footerText', 'ctaButtonLabel', 'ctaButtonUrl',
@@ -310,22 +464,42 @@ service cloud.firestore {
         ])
         && data.id == templateId
         && data.businessId == businessId
-        && data.name is string && data.name.size() >= 3 && data.name.size() <= 128
-        && data.language in ['en', 'en_IN', 'hi']
-        && data.category in ['UTILITY', 'MARKETING', 'AUTHENTICATION']
-        && data.approvalStatus in ['draft', 'pending_meta_review', 'approved', 'rejected']
-        && (!('headerText' in data) || (data.headerText is string && data.headerText.size() <= 120))
-        && data.bodyText is string && data.bodyText.size() >= 5 && data.bodyText.size() <= 1024
-        && (!('footerText' in data) || (data.footerText is string && data.footerText.size() <= 120))
-        && (!('ctaButtonLabel' in data) || (data.ctaButtonLabel is string && data.ctaButtonLabel.size() <= 60))
-        && (!('ctaButtonUrl' in data) || (data.ctaButtonUrl is string && data.ctaButtonUrl.size() <= 300))
-        && isValidTemplateVariablesList(data.variables)
-        && isValidId(data.createdByUid)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.approvalStatus == 'draft'
+        && data.createdByUid == request.auth.uid
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && isValidTemplateFields(data);
     }
 
-    function isValidAutomation(data, businessId, ruleId) {
+    function canUpdateTemplate(businessId, templateId) {
+      let next = request.resource.data;
+      return isValidId(businessId)
+        && isValidId(templateId)
+        && isManagerOrAbove(businessId)
+        && next.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'language', 'category', 'headerText',
+          'bodyText', 'footerText', 'ctaButtonLabel', 'ctaButtonUrl',
+          'variables', 'updatedAt'
+        ])
+        && next.updatedAt == request.time
+        && isValidTemplateFields(next);
+    }
+
+    function isValidAutomationFields(data, businessId) {
+      return data.name is string && data.name.size() >= 3 && data.name.size() <= 120
+        && data.isEnabled is bool
+        && data.triggerOutcomes is list
+        && data.triggerOutcomes.size() >= 1
+        && data.triggerOutcomes.size() <= 5
+        && data.triggerOutcomes.hasOnly(['missed', 'answered', 'voicemail', 'busy', 'after_hours'])
+        && arePhoneConfigIdsValid(businessId, data.phoneConfigIds, data.isEnabled)
+        && data.delaySeconds is number && data.delaySeconds >= 0 && data.delaySeconds <= 600
+        && data.cooldownMinutes is number && data.cooldownMinutes >= 15 && data.cooldownMinutes <= 43200
+        && data.onlyOutsideBusinessHours is bool
+        && isApprovedTemplate(businessId, data.templateId);
+    }
+
+    function isValidAutomationCreate(data, businessId, ruleId) {
       return data.keys().hasAll([
           'id', 'businessId', 'name', 'isEnabled', 'triggerOutcomes',
           'phoneConfigIds', 'templateId', 'delaySeconds', 'cooldownMinutes',
@@ -338,20 +512,10 @@ service cloud.firestore {
         ])
         && data.id == ruleId
         && data.businessId == businessId
-        && data.name is string && data.name.size() >= 3 && data.name.size() <= 120
-        && data.isEnabled is bool
-        && data.triggerOutcomes is list
-        && data.triggerOutcomes.size() >= 1
-        && data.triggerOutcomes.size() <= 5
-        && data.triggerOutcomes.hasOnly(['missed', 'answered', 'voicemail', 'busy', 'after_hours'])
-        && areValidPhoneConfigIds(businessId, data.phoneConfigIds)
-        && isValidId(data.templateId)
-        && data.delaySeconds is number && data.delaySeconds >= 0 && data.delaySeconds <= 600
-        && data.cooldownMinutes is number && data.cooldownMinutes >= 15 && data.cooldownMinutes <= 43200
-        && data.onlyOutsideBusinessHours is bool
-        && isValidId(data.createdByUid)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.createdByUid == request.auth.uid
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && isValidAutomationFields(data, businessId);
     }
 
     function isValidContact(data, businessId, contactId) {
@@ -384,6 +548,46 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function hasSyncedOwnerBootstrap(businessId, uid) {
+      let mAfter = getAfter(memberPath(businessId, uid));
+      let uAfter = getAfter(userMembershipPath(uid, businessId));
+      return mAfter != null
+        && uAfter != null
+        && mAfter.data.role == 'owner'
+        && mAfter.data.status == 'active'
+        && uAfter.data.role == 'owner'
+        && uAfter.data.status == 'active';
+    }
+
+    function hasSyncedUserMembershipAfter(uid, businessId, expectedRole, expectedStatus) {
+      let uAfter = getAfter(userMembershipPath(uid, businessId));
+      return uAfter != null
+        && uAfter.data.businessId == businessId
+        && uAfter.data.uid == uid
+        && uAfter.data.role == expectedRole
+        && uAfter.data.status == expectedStatus;
+    }
+
+    function hasActiveOwnerBusinessAfter(businessId, uid) {
+      let bAfter = getAfter(businessPath(businessId));
+      return bAfter != null
+        && bAfter.data.ownerUid == uid
+        && bAfter.data.accountStatus == 'active';
+    }
+
+    function hasActiveBusinessAndMemberAfter(userId, businessId) {
+      let bAfter = getAfter(businessPath(businessId));
+      let mAfter = getAfter(memberPath(businessId, userId));
+      return bAfter != null
+        && mAfter != null
+        && bAfter.data.accountStatus == 'active'
+        && mAfter.data.status == 'active';
+    }
+
+    function isValidActiveDefaultBusiness(userId, businessId) {
+      return isValidId(businessId) && hasActiveBusinessAndMemberAfter(userId, businessId);
+    }
+
     // --- Users Collection (Strict Self-Access Only, No Passwords or Roles) ---
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
@@ -393,7 +597,11 @@ service cloud.firestore {
         && request.auth.uid == userId
         && isValidUserDoc(incoming(), userId)
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          !('defaultBusinessId' in incoming())
+          || isValidActiveDefaultBusiness(userId, incoming().defaultBusinessId)
+        );
 
       allow update: if isSignedIn() && isValidId(userId)
         && request.auth.uid == userId
@@ -402,7 +610,12 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          !('defaultBusinessId' in incoming())
+          || ('defaultBusinessId' in existing() && incoming().defaultBusinessId == existing().defaultBusinessId)
+          || isValidActiveDefaultBusiness(userId, incoming().defaultBusinessId)
+        );
 
       allow delete: if false;
 
@@ -415,10 +628,18 @@ service cloud.firestore {
           && isValidUserMembershipIndex(incoming(), userId, businessId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && existsAfter(memberPath(businessId, userId))
           && getAfter(memberPath(businessId, userId)).data.role == incoming().role
           && getAfter(memberPath(businessId, userId)).data.status == incoming().status
-          && (request.auth.uid == userId || isAdminOrOwner(businessId));
+          && (
+            (isEmailVerified() && request.auth.uid == userId)
+            || (
+              isAdminOrOwner(businessId)
+              && userId != get(businessPath(businessId)).data.ownerUid
+              && incoming().role in ['admin', 'manager', 'agent']
+              && (incoming().role in ['manager', 'agent'] || memberRole(businessId) == 'owner')
+              && incoming().status == 'invited'
+            )
+          );
 
         allow update: if isSignedIn() && isValidId(userId) && isValidId(businessId)
           && isValidUserMembershipIndex(incoming(), userId, businessId)
@@ -430,19 +651,28 @@ service cloud.firestore {
           && getAfter(memberPath(businessId, userId)).data.role == incoming().role
           && getAfter(memberPath(businessId, userId)).data.status == incoming().status
           && (
-            // Branch 1: Tenant Admin or Owner updating role/status/name in sync with canonical member doc
+            // Branch 1: Tenant Admin or Owner updating non-owner role/status/name in sync with canonical member doc (no invite activation bypass)
             (
               isAdminOrOwner(businessId)
+              && userId != get(businessPath(businessId)).data.ownerUid
+              && incoming().role in ['admin', 'manager', 'agent']
+              && (incoming().role in ['manager', 'agent'] || memberRole(businessId) == 'owner')
+              && (request.auth.uid != userId || incoming().role == existing().role)
+              && (existing().status != 'invited' || incoming().status in ['invited', 'suspended'])
               && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'businessName', 'updatedAt'])
             )
-            // Branch 2: Invited user accepting their UID-targeted invitation (role locked)
+            // Branch 2: Verified invited user accepting their UID-targeted invitation (email match + role locked)
             || (
-              request.auth.uid == userId
+              isEmailVerified()
+              && request.auth.uid == userId
               && isActiveBusiness(businessId)
               && existing().status == 'invited'
               && incoming().status == 'active'
               && incoming().role == existing().role
               && incoming().businessName == existing().businessName
+              && exists(memberPath(businessId, userId))
+              && get(memberPath(businessId, userId)).data.status == 'invited'
+              && hasVerifiedMatchingEmail(get(memberPath(businessId, userId)).data.email)
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
             )
           );
@@ -458,32 +688,10 @@ service cloud.firestore {
       allow get: if isValidId(businessId) && isActiveMember(businessId);
       allow list: if false; // Users discover authorized businesses via users/{uid}/memberships
 
-      // Atomic onboarding: creates active business + owner member doc + user membership index in one batch
-      allow create: if isSignedIn() && isValidId(businessId)
-        && isValidBusiness(incoming(), businessId)
-        && incoming().ownerUid == request.auth.uid
-        && incoming().accountStatus == 'active'
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && existsAfter(memberPath(businessId, request.auth.uid))
-        && getAfter(memberPath(businessId, request.auth.uid)).data.role == 'owner'
-        && getAfter(memberPath(businessId, request.auth.uid)).data.status == 'active'
-        && existsAfter(userMembershipPath(request.auth.uid, businessId))
-        && getAfter(userMembershipPath(request.auth.uid, businessId)).data.role == 'owner'
-        && getAfter(userMembershipPath(request.auth.uid, businessId)).data.status == 'active';
+      // Atomic onboarding: requires verified email and creates active business + owner member doc + user membership index in one batch
+      allow create: if canCreateBusiness(businessId);
 
-      allow update: if isValidId(businessId)
-        && isAdminOrOwner(businessId)
-        && isValidBusiness(incoming(), businessId)
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'legalName', 'gstin', 'industry', 'city', 'state',
-          'websiteUrl', 'supportPhoneE164', 'businessHours', 'updatedAt'
-        ])
-        && incoming().id == existing().id
-        && incoming().ownerUid == existing().ownerUid
-        && incoming().accountStatus == existing().accountStatus
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+      allow update: if canUpdateBusiness(businessId);
 
       allow delete: if false;
 
@@ -497,30 +705,29 @@ service cloud.firestore {
         allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
 
         allow create: if isSignedIn() && isValidId(businessId) && isValidId(memberUid)
-          && isValidBusinessMember(incoming(), businessId, memberUid)
           && incoming().updatedAt == request.time
-          && existsAfter(userMembershipPath(memberUid, businessId))
-          && getAfter(userMembershipPath(memberUid, businessId)).data.businessId == businessId
-          && getAfter(userMembershipPath(memberUid, businessId)).data.uid == memberUid
-          && getAfter(userMembershipPath(memberUid, businessId)).data.role == incoming().role
-          && getAfter(userMembershipPath(memberUid, businessId)).data.status == incoming().status
+          && isValidBusinessMember(incoming(), businessId, memberUid)
+          && hasSyncedUserMembershipAfter(memberUid, businessId, incoming().role, incoming().status)
           && (
-            // Case A: Initial business owner bootstrap during atomic business creation
+            // Case A: Initial business owner bootstrap during atomic business creation (requires verified email)
             (
-              memberUid == request.auth.uid
+              isEmailVerified()
+              && memberUid == request.auth.uid
               && incoming().role == 'owner'
               && incoming().status == 'active'
               && incoming().invitedByUid == request.auth.uid
               && incoming().invitedAt == request.time
               && incoming().joinedAt == request.time
-              && existsAfter(businessPath(businessId))
-              && getAfter(businessPath(businessId)).data.ownerUid == request.auth.uid
-              && getAfter(businessPath(businessId)).data.accountStatus == 'active'
+              && hasActiveOwnerBusinessAfter(businessId, request.auth.uid)
             )
-            // Case B: Admin or Owner adding/inviting non-owner team members
+            // Case B: Admin or Owner adding/inviting non-owner team members (invited state only; owner-only for admin role)
             || (
               isAdminOrOwner(businessId)
+              && memberUid != get(businessPath(businessId)).data.ownerUid
               && incoming().role in ['admin', 'manager', 'agent']
+              && (incoming().role in ['manager', 'agent'] || memberRole(businessId) == 'owner')
+              && incoming().status == 'invited'
+              && !('joinedAt' in incoming())
               && incoming().invitedByUid == request.auth.uid
               && incoming().invitedAt == request.time
             )
@@ -532,16 +739,11 @@ service cloud.firestore {
               && 'inviteId' in incoming()
               && isValidId(incoming().inviteId)
               && exists(invitationPath(businessId, incoming().inviteId))
-              && get(invitationPath(businessId, incoming().inviteId)).data.status == 'pending'
-              && hasVerifiedMatchingEmail(get(invitationPath(businessId, incoming().inviteId)).data.email)
-              && incoming().email.lower() == get(invitationPath(businessId, incoming().inviteId)).data.email.lower()
-              && incoming().role == get(invitationPath(businessId, incoming().inviteId)).data.role
-              && incoming().status == 'active'
-              && incoming().invitedByUid == get(invitationPath(businessId, incoming().inviteId)).data.invitedByUid
-              && incoming().invitedAt == get(invitationPath(businessId, incoming().inviteId)).data.createdAt
-              && incoming().joinedAt == request.time
-              && getAfter(invitationPath(businessId, incoming().inviteId)).data.status == 'accepted'
-              && getAfter(invitationPath(businessId, incoming().inviteId)).data.acceptedByUid == request.auth.uid
+              && isValidAtomicInviteMemberCreate(
+                   incoming(),
+                   get(invitationPath(businessId, incoming().inviteId)).data,
+                   getAfter(invitationPath(businessId, incoming().inviteId)).data
+                 )
             )
           );
 
@@ -556,18 +758,22 @@ service cloud.firestore {
           && getAfter(userMembershipPath(memberUid, businessId)).data.role == incoming().role
           && getAfter(userMembershipPath(memberUid, businessId)).data.status == incoming().status
           && (
-            // Branch 1: Admin or Owner updating non-owner team member
+            // Branch 1: Admin or Owner updating non-owner team member (no invite activation bypass or self-role escalation)
             (
               isAdminOrOwner(businessId)
               && memberUid != get(businessPath(businessId)).data.ownerUid
               && incoming().role in ['admin', 'manager', 'agent']
-              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'fullName', 'phoneE164', 'joinedAt', 'updatedAt'])
+              && (incoming().role in ['manager', 'agent'] || memberRole(businessId) == 'owner')
+              && (request.auth.uid != memberUid || incoming().role == existing().role)
+              && (existing().status != 'invited' || incoming().status in ['invited', 'suspended'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'fullName', 'phoneE164', 'updatedAt'])
             )
-            // Branch 2: Invited user accepting their pending UID-targeted invitation
+            // Branch 2: Verified invited user accepting their pending UID-targeted invitation with matching email
             || (
-              isSignedIn()
+              isEmailVerified()
               && isActiveBusiness(businessId)
               && request.auth.uid == memberUid
+              && hasVerifiedMatchingEmail(existing().email)
               && existing().status == 'invited'
               && incoming().status == 'active'
               && incoming().role == existing().role
@@ -589,13 +795,18 @@ service cloud.firestore {
         allow get: if isValidId(businessId) && isValidId(inviteId)
           && (
             isAdminOrOwner(businessId)
-            || (isActiveBusiness(businessId) && hasVerifiedMatchingEmail(existing().email))
+            || (
+              isActiveBusiness(businessId)
+              && existing().status == 'pending'
+              && hasVerifiedMatchingEmail(existing().email)
+            )
           );
         allow list: if isValidId(businessId) && isAdminOrOwner(businessId);
 
         allow create: if isValidId(businessId) && isValidId(inviteId)
           && isAdminOrOwner(businessId)
           && isValidInvitation(incoming(), businessId, inviteId)
+          && (incoming().role in ['manager', 'agent'] || memberRole(businessId) == 'owner')
           && incoming().status == 'pending'
           && incoming().invitedByUid == request.auth.uid
           && !('acceptedByUid' in incoming())
@@ -681,59 +892,31 @@ service cloud.firestore {
         allow get: if isValidId(businessId) && isValidId(templateId) && isActiveMember(businessId);
         allow list: if isValidId(businessId) && isActiveMember(businessId);
 
-        allow create: if isValidId(businessId) && isValidId(templateId)
-          && isManagerOrAbove(businessId)
-          && isValidTemplate(incoming(), businessId, templateId)
-          && incoming().approvalStatus == 'draft'
-          && incoming().createdByUid == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+        allow create: if canCreateTemplate(businessId, templateId);
 
-        allow update: if isValidId(businessId) && isValidId(templateId)
-          && isManagerOrAbove(businessId)
-          && isValidTemplate(incoming(), businessId, templateId)
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'language', 'category', 'headerText',
-            'bodyText', 'footerText', 'ctaButtonLabel', 'ctaButtonUrl',
-            'variables', 'updatedAt'
-          ])
-          && incoming().id == existing().id
-          && incoming().businessId == existing().businessId
-          && incoming().approvalStatus == existing().approvalStatus
-          && incoming().createdByUid == existing().createdByUid
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time;
+        allow update: if canUpdateTemplate(businessId, templateId);
 
         allow delete: if isValidId(businessId) && isValidId(templateId) && isManagerOrAbove(businessId);
       }
 
-      // 4. Post-Call Automations (Validates every array item, phone refs, and approved template)
+      // 4. Post-Call Automations (Enabled rules require active + webhook_configured phones & approved template; backend independently re-verifies at execution)
       match /automations/{ruleId} {
         allow get: if isValidId(businessId) && isValidId(ruleId) && isActiveMember(businessId);
         allow list: if isValidId(businessId) && isActiveMember(businessId);
 
         allow create: if isValidId(businessId) && isValidId(ruleId)
           && isManagerOrAbove(businessId)
-          && isValidAutomation(incoming(), businessId, ruleId)
-          && incoming().createdByUid == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && isApprovedTemplate(businessId, incoming().templateId);
+          && isValidAutomationCreate(incoming(), businessId, ruleId);
 
         allow update: if isValidId(businessId) && isValidId(ruleId)
           && isManagerOrAbove(businessId)
-          && isValidAutomation(incoming(), businessId, ruleId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'isEnabled', 'triggerOutcomes', 'phoneConfigIds',
             'templateId', 'delaySeconds', 'cooldownMinutes',
             'onlyOutsideBusinessHours', 'updatedAt'
           ])
-          && incoming().id == existing().id
-          && incoming().businessId == existing().businessId
-          && incoming().createdByUid == existing().createdByUid
-          && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && isApprovedTemplate(businessId, incoming().templateId);
+          && isValidAutomationFields(incoming(), businessId);
 
         allow delete: if isValidId(businessId) && isValidId(ruleId) && isManagerOrAbove(businessId);
       }
@@ -745,14 +928,14 @@ service cloud.firestore {
         allow write: if false;
       }
 
-      // 6a. Verifiable WhatsApp Consent Evidence (Backend-Verified Read-Only)
+      // 6a. Verifiable WhatsApp Consent Evidence (Backend-Verified Source of Truth; Read-Only)
       match /optInRecords/{optInId} {
         allow get: if isValidId(businessId) && isValidId(optInId) && isActiveMember(businessId);
         allow list: if isValidId(businessId) && isActiveMember(businessId);
         allow write: if false;
       }
 
-      // 6b. Customer Contacts (Optional call-history fields; optIn=true requires backend-verified optInRecordId)
+      // 6b. Customer Contacts (optInSource & optInVerifiedAt are backend-only; optIn=true requires verified optInRecordId)
       match /contacts/{contactId} {
         allow get: if isValidId(businessId) && isValidId(contactId) && isActiveMember(businessId);
         allow list: if isValidId(businessId) && isActiveMember(businessId);
@@ -761,6 +944,9 @@ service cloud.firestore {
           && isActiveMember(businessId)
           && isValidContact(incoming(), businessId, contactId)
           && hasVerifiableOptIn(businessId, incoming())
+          && (incoming().whatsappOptIn == true || !('optInRecordId' in incoming()))
+          && !('optInSource' in incoming())
+          && !('optInVerifiedAt' in incoming())
           && !('lastCallAt' in incoming())
           && !('lastOutcome' in incoming())
           && (!('totalCalls' in incoming()) || incoming().totalCalls == 0)
@@ -771,9 +957,14 @@ service cloud.firestore {
           && isActiveMember(businessId)
           && isValidContact(incoming(), businessId, contactId)
           && hasVerifiableOptIn(businessId, incoming())
+          && (
+            incoming().whatsappOptIn == true
+            || !('optInRecordId' in incoming())
+            || ('optInRecordId' in existing() && incoming().optInRecordId == existing().optInRecordId)
+          )
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'fullName', 'email', 'city', 'segment',
-            'whatsappOptIn', 'optInRecordId', 'optInSource', 'optInVerifiedAt',
+            'whatsappOptIn', 'optInRecordId',
             'notes', 'updatedAt'
           ])
           && incoming().id == existing().id
